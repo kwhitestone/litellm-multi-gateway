@@ -420,6 +420,8 @@ PaaS 默认提供 HTTPS（TLS 终止），无需自配证书。容器启动时�
 
 混合 Key 的普通模型和 aliases 仍走 LiteLLM 原生权限与路由；订阅请求必须使用完整 `codex_subscription-` 模型名，且同时满足不可变 Key 引用登记、实时 Key 模型权限和订阅模型白名单。模型发现返回原生普通模型与获准订阅模型的并集；订阅数据库不可读时，此发现接口也拒绝访问。修改现有 Key 时保留原密钥、预算、历史和 metadata；不要用空 models 表示混合访问。
 
+订阅 Responses 支持原生 `web_search`：声明仅接受 `type`、布尔值 `external_web_access` 和由 `text`/`image` 组成的 `search_content_types`。搜索调用、URL 引用及其会话回放通过同一订阅鉴权与原生 ChatGPT provider；未知声明字段、`custom`/freeform 工具和其他托管工具仍拒绝。Codex 使用 `web_search = "live"` 启用；实际调用及引用应出现在 Responses SSE 和 Codex 事件中，普通文本回复不构成搜索验收。
+
 首次升级时，须完成新旧镜像的蓝绿切换后再编辑名单；旧版 Pod 和回滚到旧镜像的 Pod 仍按环境变量鉴权，不能读取热更新名单。回滚前应核对环境变量是否符合期望的放行范围。只要配置 PostgreSQL，名单始终由 PG 管理，与 `SUBSCRIPTION_OWNER_DIR` 凭据存储方式无关；不配置数据库的文件模式使用静态名单。
 
 ## 常见问题

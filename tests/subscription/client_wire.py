@@ -40,6 +40,11 @@ class Body(httpx.AsyncByteStream):
 
     async def __aiter__(self):
         assert self.lease.snapshot is None
+        if any(tool.get('type') == 'web_search' for tool in self.request.get('tools', [])):
+            from web_search import frames
+            async for frame in frames(self.request):
+                yield frame
+            return
         items = self.request["input"]
         mode = (
             next((i.get("content") for i in items if i.get("role") == "user"), "")

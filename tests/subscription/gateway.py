@@ -294,6 +294,10 @@ async def main():
             from manage.subscription_store import OwnerStore
 
             install(proxy.app, OwnerStore(root), {k: hash_token(hash_token(keys[k])) for k in LABELS}, ["gpt-fixture-a", "gpt-fixture-b"])
+            if sys.argv[1:] == ['client', 'web_search']:
+                from web_search import check
+                await check(app, keys, PUBLIC, bodies)
+                return
             if sys.argv[1:] == ["client", "postgres"]:
                 from postgres_audit import check
                 await check(app, keys, PUBLIC, bodies, attempts, [expected_access, fixture_refresh])

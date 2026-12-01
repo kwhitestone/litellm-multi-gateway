@@ -11,6 +11,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from uuid import uuid4
+from urllib.parse import urlsplit
 
 import anyio
 import httpx
@@ -96,6 +97,54 @@ def model_routes(slugs):
     return {PUBLIC_PREFIX + s: ("chatgpt/" + s, DEPLOYMENT_PREFIX + "-" + s) for s in slugs}
 
 
+def public_url(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = urlsplit(value)
+        return parsed.scheme in ('http', 'https') and bool(parsed.hostname) and parsed.username is None
+    except ValueError:
+        return False
+
+
+def url_citation(value):
+    return (
+        isinstance(value, dict)
+        and set(value) == {'type', 'url', 'title', 'start_index', 'end_index'}
+        and value['type'] == 'url_citation'
+        and public_url(value['url'])
+        and isinstance(value['title'], str)
+        and type(value['start_index']) is int and type(value['end_index']) is int
+        and 0 <= value['start_index'] <= value['end_index']
+    )
+
+
+def search_call(item):
+    action = item.get('action')
+    if not (
+        set(item) <= {'type', 'id', 'status', 'action'}
+        and isinstance(item.get('id'), str) and bool(item['id'])
+        and item.get('status') == 'completed'
+        and isinstance(action, dict)
+    ):
+        return False
+    kind = action.get('type')
+    if kind == 'search':
+        return (
+            set(action) <= {'type', 'query', 'queries'}
+            and ('query' in action or 'queries' in action)
+            and isinstance(action.get('query', ''), str)
+            and isinstance(action.get('queries', []), list)
+            and all(isinstance(query, str) for query in action.get('queries', []))
+        )
+    if kind == 'open_page':
+        return set(action) == {'type', 'url'} and public_url(action['url'])
+    if kind == 'find':
+        return (set(action) == {'type', 'url', 'pattern'} and public_url(action['url'])
+                and isinstance(action['pattern'], str))
+    return False
+
+
 def text_content(value, allowed):
     return isinstance(value, str) or (
         isinstance(value, list)
@@ -104,7 +153,9 @@ def text_content(value, allowed):
             and set(part) <= {"type", "text", "annotations"}
             and part.get("type") in allowed
             and isinstance(part.get("text"), str)
-            and ("annotations" not in part or part["annotations"] == [])
+            and isinstance(part.get('annotations', []), list)
+            and all(part.get('type') == 'output_text' and url_citation(annotation)
+                    for annotation in part.get('annotations', []))
             for part in value
         )
     )
@@ -114,6 +165,8 @@ def input_item(item):
     if not isinstance(item, dict):
         return False
     kind = item.get("type", "message")
+    if kind == 'web_search_call':
+        return search_call(item)
     if kind == "message":
         return (
             set(item) <= {"type", "role", "content", "id", "status", "phase"}
@@ -155,6 +208,15 @@ def function_tool(tool):
 def local_tool(tool):
     if function_tool(tool):
         return True
+    if isinstance(tool, dict) and tool.get('type') == 'web_search':
+        content_types = tool.get('search_content_types', ['text'])
+        return (
+            set(tool) <= {'type', 'external_web_access', 'search_content_types'}
+            and isinstance(tool.get('external_web_access', True), bool)
+            and isinstance(content_types, list) and bool(content_types)
+            and all(content_type in ('text', 'image') for content_type in content_types)
+            and len(content_types) == len(set(content_types))
+        )
     return (
         isinstance(tool, dict)
         and tool.get("type") == "namespace"

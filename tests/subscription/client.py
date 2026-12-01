@@ -275,7 +275,7 @@ async def check(app, keys, model, bodies, attempts, stages):
         start = len(attempts)
         for options in (
             {"model": "codex_subscription-gpt-unverified"},
-            {"tools": [{"type": "web_search"}]},
+            {"tools": [{"type": "web_search", "unknown_option": True}]},
             {"tools": [{"type": "mcp", "server_label": "fixture"}]},
             {"store": True},
             {"previous_response_id": "resp_fixture"},
