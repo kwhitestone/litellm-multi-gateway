@@ -6,8 +6,12 @@ the one-time user code in the start response alone (never in status or logs).
 Tokens never leave the process except encrypted into PG.
 """
 
+import logging
+import socket
+import ssl
 import threading
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from litellm.llms.chatgpt.authenticator import Authenticator
@@ -26,6 +30,29 @@ router = APIRouter(prefix="/manage", dependencies=[Depends(auth.require_session)
 NO_STORE = {"Cache-Control": "no-store"}
 _lock = threading.Lock()
 _flow = {"state": "idle"}  # idle | pending | failed | done; never holds secrets for status
+
+
+log = logging.getLogger(__name__)
+
+
+def _failure_kind(exc):
+    """Secret-free category for a device-code failure; never uses exception messages."""
+    chain = []
+    while exc is not None and exc not in chain:  # native re-raises inside except: original is __context__
+        chain.append(exc)
+        exc = exc.__cause__ or exc.__context__
+    for kind, types in (("network/dns", socket.gaierror), ("network/tls", ssl.SSLError),
+                        ("timeout", httpx.TimeoutException)):
+        if any(isinstance(e, types) for e in chain):
+            return kind, chain
+    for e in chain:
+        if isinstance(e, httpx.HTTPStatusError):
+            return f"rejected/http-{e.response.status_code}", chain
+    if any(isinstance(e, httpx.ProxyError) for e in chain):
+        return "network/proxy", chain
+    if any(isinstance(e, (httpx.TransportError, OSError)) for e in chain):
+        return "network/connect", chain
+    return "invalid-response", chain
 
 
 class _DeviceLogin(Authenticator):
@@ -56,8 +83,11 @@ def start_login():
         native = _DeviceLogin()
         try:
             device = native._request_device_code()
-        except Exception:  # noqa: BLE001
-            raise HTTPException(502, "device code request failed") from None
+        except Exception as exc:  # noqa: BLE001 - native messages may echo upstream payloads
+            kind, chain = _failure_kind(exc)
+            log.warning("subscription device code request failed kind=%s chain=%s",
+                        kind, "<-".join(type(e).__name__ for e in chain))
+            raise HTTPException(502, "device code request failed: " + kind) from None
         _flow["state"] = "pending"
     threading.Thread(target=_complete, args=(native, device), daemon=True).start()
     return JSONResponse({"verify_url": CHATGPT_DEVICE_VERIFY_URL, "user_code": device["user_code"]},

@@ -18,6 +18,7 @@ import psycopg2
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from litellm.llms.chatgpt import authenticator as native
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
 from manage import auth, subscription_login, subscription_pgstore as pg
 
@@ -74,6 +75,47 @@ def main():
         for site in ("same-site", "cross-site"):
             assert admin.post("/manage/api/subscription/disable", headers={"Sec-Fetch-Site": site}).status_code == 403
         assert pg.status()["state"] == "absent"  # refused before any write
+
+        # Device-code failures: classified, secret-free detail in response and server log.
+        import socket
+        import ssl
+        req = httpx.Request("POST", native.CHATGPT_DEVICE_CODE_URL)
+
+        def connect_error(cause):
+            def fail(request):
+                try:
+                    raise cause
+                except Exception as exc:  # noqa: BLE001 - mimic httpcore chaining
+                    raise httpx.ConnectError("fixture-refresh-old connect failed", request=request) from exc
+            return fail
+
+        def raise_(exc):
+            def fail(request):
+                raise exc
+            return fail
+
+        cases = [
+            (connect_error(socket.gaierror(-2, "Name or service not known")), "network/dns"),
+            (connect_error(ssl.SSLError(1, "fixture-refresh-old")), "network/tls"),
+            (connect_error(ConnectionRefusedError(111, "refused")), "network/connect"),
+            (raise_(httpx.ProxyError("fixture-refresh-old", request=req)), "network/proxy"),
+            (raise_(httpx.ConnectTimeout("t", request=req)), "timeout"),
+            (raise_(httpx.ReadTimeout("t", request=req)), "timeout"),
+            (lambda request: httpx.Response(403, text="<html>cloudflare fixture-refresh-old</html>"), "rejected/http-403"),
+            (lambda request: httpx.Response(200, json={"user_code": "UCODE-1234"}), "invalid-response"),
+        ]
+        for handler, kind in cases:
+            log.truncate(0)
+            log.seek(0)
+            # Wrapped in litellm's HTTPHandler so its Timeout/masked-status wrapping is exercised.
+            with httpx.Client(transport=httpx.MockTransport(handler)) as client, \
+                    patch.object(native, "_get_httpx_client", return_value=HTTPHandler(client=client)):
+                r = admin.post("/manage/api/subscription/login")
+            assert r.status_code == 502, (kind, r.status_code)
+            assert r.json()["detail"] == "device code request failed: " + kind, (kind, r.json())
+            assert "kind=" + kind in log.getvalue(), (kind, log.getvalue())
+            assert subscription_login._flow["state"] == "idle"  # retry allowed
+            assert not any(s in r.text or s in log.getvalue() for s in SECRETS), kind
 
         polls = []
         exchanges = []
