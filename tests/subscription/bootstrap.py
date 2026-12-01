@@ -1,0 +1,42 @@
+"""Import the packaged server entry point synchronously without starting a listener or DB."""
+
+import hashlib
+import json
+import os
+import runpy
+import sys
+import tempfile
+from pathlib import Path
+
+root = Path(tempfile.mkdtemp())
+os.environ.update(
+    PRISMA_SCHEMA_PATH="/tmp/nonexistent-schema",
+    BACKENDS_PATH="/tmp/fixture-backends.yaml",
+    LITELLM_CONFIG_PATH="/tmp/fixture-config.yaml",
+    GEN_CONFIG_PATH="/src/litellm/profiles/gen_config.py",
+)
+Path(os.environ["BACKENDS_PATH"]).write_text("backends: {}\n")
+if sys.argv[1] == "owner":
+    os.environ.update(
+        SUBSCRIPTION_OWNER_DIR=str(root),
+        SUBSCRIPTION_APPROVED_REFS=json.dumps(
+            {name: hashlib.sha256(name.encode()).hexdigest() for name in ("lbw-key", "djq-key", "wyl-key")}
+        ),
+    )
+app = runpy.run_path("/app/server.py")["app"]
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+assert (user_api_key_auth in app.dependency_overrides) == (sys.argv[1] == "owner")
+assert Path(os.environ["LITELLM_CONFIG_PATH"]).is_file()
+assert "chatgpt/" not in Path(os.environ["LITELLM_CONFIG_PATH"]).read_text()
+assert not list(root.iterdir())
+print(
+    json.dumps(
+        {
+            "entry": sys.argv[1],
+            "native_auth_overlay": user_api_key_auth in app.dependency_overrides,
+            "generated_config_has_subscription": False,
+            "credential_files_created": 0,
+        }
+    )
+)

@@ -1,0 +1,106 @@
+"""Exclusive worker-side storage for LiteLLM's native, rotating ChatGPT credential."""
+
+import fcntl
+import json
+import os
+import stat
+import threading
+import time
+from pathlib import Path
+
+from litellm.llms.chatgpt.authenticator import TOKEN_EXPIRY_SKEW_SECONDS, Authenticator
+
+
+class OwnerStore(Authenticator):
+    def __init__(self, directory: Path):
+        # Hold the directory inode for the process lifetime; never fall back to HOME.
+        self.fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            self._private(self.fd, directory=True)
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            os.close(self.fd)
+            raise
+        self.pid = os.getpid()
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def _private(fd, directory=False):
+        st = os.fstat(fd)
+        mode = stat.S_IMODE(st.st_mode)
+        if st.st_uid != os.geteuid() or mode != (0o700 if directory else 0o600):
+            raise PermissionError("invalid subscription storage ownership or permissions")
+        if not directory and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
+            raise PermissionError("invalid subscription credential file")
+
+    def _record(self):
+        if os.getpid() != self.pid:
+            raise RuntimeError("owner process changed")
+        self._private(self.fd, directory=True)
+        try:
+            os.stat(".refreshing", dir_fd=self.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise RuntimeError("incomplete refresh requires reconciliation")
+        fd = os.open("auth.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+        with os.fdopen(fd) as file:
+            self._private(fd)
+            record = json.load(file)
+        self._validate(record)
+        return record
+
+    @staticmethod
+    def _validate(data):
+        if not isinstance(data, dict) or not all(
+            isinstance(data.get(k), str) and data[k]
+            for k in ("access_token", "id_token", "refresh_token", "account_id")
+        ):
+            raise RuntimeError("incomplete subscription credential")
+        if type(data.get("expires_at")) not in (int, float) or not (0 < data["expires_at"] < float("inf")):
+            raise RuntimeError("invalid subscription expiry")
+
+    def _write_auth_file(self, data):
+        # Called by the native _refresh_tokens inside the process-wide transaction.
+        self._validate(data)
+        if data["account_id"] != self._refresh_account:
+            raise RuntimeError("subscription account changed")
+        fd = os.open(
+            ".auth.next", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self.fd
+        )
+        try:
+            with os.fdopen(fd, "w") as file:
+                json.dump(data, file)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(".auth.next", "auth.json", src_dir_fd=self.fd, dst_dir_fd=self.fd)
+            os.fsync(self.fd)
+        finally:
+            try:
+                os.unlink(".auth.next", dir_fd=self.fd)
+            except FileNotFoundError:
+                pass
+
+    def get_access_token(self):
+        with self.lock:
+            data = self._record()
+            if time.time() < data["expires_at"] - TOKEN_EXPIRY_SKEW_SECONDS:
+                return data["access_token"]
+            # Durable marker prevents reusing a possibly spent refresh after an
+            # ambiguous exchange, disk failure or process death.
+            marker = os.open(".refreshing", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=self.fd)
+            os.close(marker)
+            os.fsync(self.fd)
+            self._refresh_account = data["account_id"]
+            try:
+                new = self._refresh_tokens(data["refresh_token"])
+                os.unlink(".refreshing", dir_fd=self.fd)
+                os.fsync(self.fd)
+                return new["access_token"]
+            except Exception:  # noqa: BLE001 - sanitize provider and filesystem errors
+                # Native exceptions may incorporate the upstream response body.
+                raise RuntimeError("subscription refresh requires reconciliation") from None
+
+    def get_account_id(self):
+        with self.lock:
+            return self._record()["account_id"]

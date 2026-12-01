@@ -96,6 +96,14 @@ except Exception as exc:
 # 1. import LiteLLM 的 app（会触发 config.yaml 加载 + 路由注册）
 from litellm.proxy.proxy_server import app  # noqa: E402
 
+# Optional local owner overlay. Shared PG and regenerated backend lists never contain it.
+if os.environ.get("SUBSCRIPTION_OWNER_DIR"):
+    import json
+    from pathlib import Path
+    from manage.subscription_owner import install
+    install(app, Path(os.environ["SUBSCRIPTION_OWNER_DIR"]),
+            json.loads(os.environ["SUBSCRIPTION_APPROVED_REFS"]))
+
 # 2. 挂自建管理页
 from manage.routes import router as manage_router  # noqa: E402
 app.include_router(manage_router)
