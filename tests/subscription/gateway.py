@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import secrets
 import sys
 import tempfile
@@ -32,7 +33,7 @@ LABELS = ("lbw-key", "djq-key", "wyl-key")
 
 
 async def main():
-    base = json.loads(Path("/fixture.json").read_text())
+    base = json.loads(Path(os.environ.get("SUBSCRIPTION_TEST_BASELINE", "/fixture.json")).read_text())
     logging.disable(logging.CRITICAL)
     proxy.master_key = "sk-" + secrets.token_hex(24)
     proxy.prisma_client = MagicMock()
@@ -152,16 +153,19 @@ async def main():
 
             grant = permit.get()
             assert request.url.path == "/backend-api/codex/responses"
-            assert grant.active
+            assert grant.active and request.headers["x-client-request-id"] == grant.request_id
             current, label = grant.identity, grant.subject
             assert label in LABELS and current.token == entries[label].token
             owner_subjects.append(label)
             attempts.append("private")
             if client_suite:
                 from client_wire import Body
-                body = Body(json.loads(request.content), credential.get())
+                data = json.loads(request.content)
+                if data["input"] == "rate_http":
+                    return httpx.Response(429, headers={"Retry-After": "12"}, text="private-fixture-diagnostic")
+                body = Body(data, credential.get())
                 bodies.append(body)
-                return httpx.Response(200, stream=body, request=request, headers={"content-type": "text/event-stream"})
+                return httpx.Response(200, stream=body, request=request, headers={"content-type": "text/event-stream", "x-request-id": "req-0123456789abcdef0123456789abcdef"})
         elif request.url.host == "legacy.invalid":
             attempts.append("legacy")
         else:
@@ -293,6 +297,8 @@ async def main():
             from manage.subscription_owner import install
             from manage.subscription_store import OwnerStore
 
+            # Rebuild ASGI middleware after the pre-install comparison requests.
+            proxy.app.middleware_stack = None
             install(proxy.app, OwnerStore(root), {k: hash_token(hash_token(keys[k])) for k in LABELS}, ["gpt-fixture-a", "gpt-fixture-b"])
             if sys.argv[1:] == ['client', 'web_search']:
                 from web_search import check
@@ -305,6 +311,10 @@ async def main():
             if sys.argv[1:] == ["client", "failure_audit"]:
                 from failure_audit import check
                 await check(app, keys[LABELS[0]], PUBLIC, [expected_access, fixture_refresh, *keys.values()])
+                return
+            if sys.argv[1:] == ["client", "codex_failures"]:
+                from codex_failures import check
+                await check(app, keys[LABELS[0]], PUBLIC)
                 return
             if sys.argv[1:] == ["client", "cli"]:
                 from cli_roundtrip import check

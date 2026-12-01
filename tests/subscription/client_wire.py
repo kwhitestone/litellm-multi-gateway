@@ -135,6 +135,21 @@ class Body(httpx.AsyncByteStream):
             if i == 1:
                 if mode == "cancel":
                     await self.release.wait()
+                if mode in ("overload", "bad_retry"):
+                    retry = "308" if mode == "overload" else "9999999999"
+                    error = {"type": "service_unavailable_error", "code": "server_is_overloaded",
+                             "message": "private-fixture-diagnostic", "headers": {"retry-after": retry,
+                             "Authorization": "private-fixture-diagnostic"}}
+                    for frame in (dict(type="error", error=error), dict(type="response.failed",
+                                  response=dict(active, status="failed", error=error, usage=USAGE))):
+                        yield ("data: " + json.dumps(frame) + "\n\n").encode()
+                    return
+                if mode == "malformed":
+                    yield b'data: {"private-fixture-diagnostic"\n\n'
+                    return
+                if mode == "untyped":
+                    yield b'data: {"error":{"message":"private-fixture-diagnostic"}}\n\n'
+                    return
                 if mode == "eof":
                     return
                 if mode == "reset":

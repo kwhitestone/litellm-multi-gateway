@@ -109,25 +109,33 @@ async def check(app, keys, model, bodies, attempts, stages):
             == ["ok"]
         )
         assert bodies[-1].closed.is_set()
-        for mode in ("eof", "reset"):
+        for mode, code in (("eof", "upstream_premature_eof"), ("reset", "upstream_read_error"),
+                           ("malformed", "upstream_decode_error"), ("untyped", "upstream_decode_error"),
+                           ("overload", "server_is_overloaded"), ("bad_retry", "server_is_overloaded")):
             before = len(attempts)
-            try:
-                stream = await sdk.responses.create(model=model, input=mode, stream=True)
-            except APIStatusError as exc:
-                raise AssertionError(
-                    f"{mode} HTTP {exc.status_code}, upstream attempts {len(attempts) - before}"
-                ) from None
-            async with stream:
-                types = []
-                try:
-                    async for event in stream:
-                        types.append(event.type)
-                except APIError as exc:
-                    assert "private-fixture-diagnostic" not in str(exc)
-                else:
-                    raise AssertionError(f"{mode} silently ended")
-            assert types[0] == "response.created" and "response.completed" not in types
-            assert attempts[before:] == ["private"] and bodies[-1].closed.is_set()
+            wire = await app.post("/v1/responses", headers={"Authorization": "Bearer " + keys["lbw-key"]},
+                                  json={"model": model, "input": mode, "stream": True})
+            assert wire.status_code == 200 and "private-fixture-diagnostic" not in wire.text
+            frames = [json.loads(line[6:]) for line in wire.text.splitlines()
+                      if line.startswith("data: ") and line[6:] != "[DONE]"]
+            assert [f.get("type") for f in frames] == ["response.created", "error", "response.failed"], mode
+            error, terminal = frames[-2:]
+            assert error["code"] == terminal["response"]["error"]["code"] == code
+            assert terminal["response"]["status"] == "failed" and error["sequence_number"] < terminal["sequence_number"]
+            assert terminal["response"]["id"] == frames[0]["response"]["id"]
+            assert wire.headers["x-request-id"] and attempts[before:] == ["private"] and bodies[-1].closed.is_set()
+            if mode == "overload":
+                assert terminal["response"]["error"]["headers"] == {"retry-after": "308"}
+                assert terminal["response"]["error"]["type"] == "service_unavailable_error"
+                assert terminal["response"]["usage"]["total_tokens"] == 18
+            elif mode == "bad_retry":
+                assert "retry-after" not in wire.text
+            else:
+                assert terminal["response"].get("usage") is None
+        rate = await app.post("/v1/responses", headers={"Authorization": "Bearer " + keys["lbw-key"]},
+                              json={"model": model, "input": "rate_http", "stream": True})
+        assert rate.status_code == 429 and rate.headers["retry-after"] == "12"
+        assert "private-fixture-diagnostic" not in rate.text
         events = await consume(sdk, model=model, input="incomplete")
         assert (
             events[-1].type == "response.incomplete"

@@ -4,9 +4,11 @@ import asyncio
 import concurrent.futures
 import hashlib
 import inspect
+import json
 import logging
 import re
 import secrets
+import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from importlib.metadata import version
@@ -16,6 +18,7 @@ from urllib.parse import urlsplit
 import anyio
 import httpx
 import litellm
+from litellm.types.llms.openai import GenericEvent, ResponseFailedEvent
 from fastapi import HTTPException
 from litellm.completion_extras.litellm_responses_transformation.handler import responses_api_bridge
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
@@ -29,7 +32,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.http_parsing_utils import _read_request_body
 
-from .subscription_transport import OwnerHTTP
+from .subscription_transport import ERROR, OwnerHTTP, OwnerStream
 from .subscription_store import AccessSnapshot
 from .subscription_allowlist import StaticAllowlist, explicit_subscription_models, parse_seed
 
@@ -51,6 +54,68 @@ class Grant:
     request_id: str = field(default_factory=lambda: str(uuid4()))
     active: bool = True
     upstream: httpx.Response | None = None
+    stream: OwnerStream | None = None
+    upstream_id: str | None = None
+    error: dict | None = None
+    status: str = "pending"
+    http_status: int | None = None
+
+
+class SubscriptionTrace:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] not in CREATES | CHATS:
+            return await self.app(scope, receive, send)
+        started = time.monotonic()
+        cancel = None
+        sent_end = False
+
+        async def observed_receive():
+            nonlocal cancel
+            message = await receive()
+            if message["type"] == "http.disconnect" and not sent_end:
+                cancel = "client_disconnect"
+            return message
+
+        async def observed_send(message):
+            nonlocal sent_end, cancel
+            grant = scope.get("subscription_grant")
+            if grant and message["type"] == "http.response.start":
+                headers = [(k, v) for k, v in message["headers"] if k.lower() != b"x-request-id"]
+                headers.append((b"x-request-id", grant.request_id.encode()))
+                if message["status"] >= 400 and grant.error and "headers" in grant.error:
+                    headers.append((b"retry-after", grant.error["headers"]["retry-after"].encode()))
+                message = {**message, "headers": headers}
+            try:
+                await send(message)
+            except OSError:
+                cancel = "client_disconnect"
+                raise
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                sent_end = True
+
+        try:
+            await self.app(scope, observed_receive, observed_send)
+        except asyncio.CancelledError:
+            cancel = cancel or "task_cancelled"
+            raise
+        finally:
+            grant = scope.get("subscription_grant")
+            if grant:
+                error = grant.error or {}
+                status = grant.status
+                if status == "pending":
+                    status = "cancelled" if cancel else "failed"
+                receipt = dict(request_id=grant.request_id, upstream_request_id=grant.upstream_id,
+                               phase="stream" if grant.stream else "dispatch", status=status,
+                               error_code=error.get("code"), error_type=error.get("type"),
+                               cancel_source=cancel or ("upstream" if error.get("code") == "upstream_cancelled" else None),
+                               downstream_finished=sent_end,
+                               retry_after=error.get("headers", {}).get("retry-after"),
+                               duration_ms=round((time.monotonic() - started) * 1000))
+                logging.getLogger("uvicorn.error").info("subscription_terminal %s", json.dumps(receipt))
 
 
 @dataclass
@@ -332,9 +397,14 @@ async def terminal_events(source):
     # Stop on the protocol terminal even if the backend keeps the socket open.
     items = {}
     texts = {}
+    grant = source.logging_obj.grant
+    failed = None
+    response_id = None
     try:
         async for event in source:
-            if event.type == "response.output_item.done":
+            if event.type == "response.created":
+                response_id = event.response.id
+            elif event.type == "response.output_item.done":
                 record_output_item_chunk(event.model_dump(exclude_unset=True), items)
             elif event.type == "response.output_text.done":
                 record_output_text_chunk(event.model_dump(exclude_unset=True), items, texts)
@@ -347,22 +417,28 @@ async def terminal_events(source):
                             event.model_dump(exclude_unset=True), {**texts, **items}
                         )
                     )
+                grant.status = event.response.status
                 yield event
                 return
             yield event
     except Exception:
-        # 1.98 records the typed failure (including usage) before raising for fallback.
-        # Retain its terminal envelope while replacing the upstream diagnostic.
+        # LiteLLM raises on a failed terminal after recording its real usage.
         failed = source.completed_response
-        if failed is not None and failed.type == "response.failed" and failed.response.status == "failed":
-            payload = failed.model_dump(exclude_unset=True)
-            payload["response"]["error"] = {"code": "server_error", "message": "subscription upstream failed"}
-            if source.logging_obj.grant.route_type == "aresponses":
-                await source.logging_obj.record_failed_terminal()
-            yield type(failed).model_validate(payload)
-            return
-        raise RuntimeError("subscription upstream interrupted") from None
-    raise RuntimeError("subscription upstream missing terminal response")
+    if failed is None or failed.type != "response.failed":
+        failed = ResponseFailedEvent.model_validate(grant.stream.failure_frame(
+            dict(ERROR, code="upstream_decode_error")))
+    if response_id is not None:
+        failed.response.id = response_id
+    grant.status = "failed"
+    error = failed.response.error
+    if grant.route_type == "aresponses":
+        try:
+            await source.logging_obj.record_failed_terminal()
+        except Exception:
+            logging.getLogger("uvicorn.error").error("subscription_audit_failed request_id=%s", grant.request_id)
+    yield GenericEvent(type="error", sequence_number=failed.sequence_number - 1, code=error["code"],
+                       message=error["message"], param=None, **({"headers": error["headers"]} if "headers" in error else {}))
+    yield failed
 
 
 SNAPSHOT_POOL = concurrent.futures.ThreadPoolExecutor(4, thread_name_prefix="subscription-credential")
@@ -413,7 +489,6 @@ class OwnerRouter(litellm.Router):
             lease = CredentialLease(snapshot)
             context = credential.set(lease)
             try:
-                logging.getLogger(__name__).info("subscription dispatch subject=%s", grant.subject)
                 result = await original_function(
                     model=provider,
                     **{**options, "stream": True},
@@ -443,6 +518,8 @@ class OwnerRouter(litellm.Router):
                     if event.type in TERMINALS:
                         return event.response
             except Exception:  # noqa: BLE001 - upstream errors can include credential material
+                if grant.http_status in (429, 503) and grant.error and "headers" in grant.error:
+                    raise HTTPException(grant.http_status, grant.error["code"]) from None
                 raise HTTPException(502, "subscription upstream failed") from None
             finally:
                 lease.snapshot = None
@@ -457,6 +534,7 @@ def install(app, store, approved=None, verified_models=None, *, policy=None):
     if policy is None:
         subjects, models = parse_seed(approved, verified_models)
         policy = StaticAllowlist(subjects, models)
+    app.add_middleware(SubscriptionTrace)
     app.state.subscription_allowlist = policy
 
     async def current_policy():
@@ -579,6 +657,8 @@ def install(app, store, approved=None, verified_models=None, *, policy=None):
                 request_options(data)
         route_type = "acompletion" if path in CHATS else "aresponses"
         grant = Grant(identity, label, model, route_type) if private and label else None
+        if grant:
+            request.scope["subscription_grant"] = grant
         token = permit.set(grant)
         try:
             yield identity
