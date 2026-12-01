@@ -99,7 +99,7 @@ from litellm.proxy.proxy_server import app  # noqa: E402
 # Optional subscription owner overlay. Shared PG and regenerated backend lists never contain it.
 # Activation needs both approved key refs and verified models; otherwise every private name is denied
 # by the ordinary router (unknown model). The credential is a local private dir or, by default, PG.
-if os.environ.get("SUBSCRIPTION_APPROVED_REFS") and os.environ.get("SUBSCRIPTION_VERIFIED_MODELS"):
+if os.environ.get("DATABASE_URL") or (os.environ.get("SUBSCRIPTION_APPROVED_REFS") and os.environ.get("SUBSCRIPTION_VERIFIED_MODELS")):
     import json
     from manage.subscription_owner import install
     if os.environ.get("SUBSCRIPTION_OWNER_DIR"):
@@ -109,9 +109,19 @@ if os.environ.get("SUBSCRIPTION_APPROVED_REFS") and os.environ.get("SUBSCRIPTION
     else:
         from manage.subscription_pgstore import PgOwnerStore
         _owner_store = PgOwnerStore()
-    install(app, _owner_store,
-            json.loads(os.environ["SUBSCRIPTION_APPROVED_REFS"]),
-            json.loads(os.environ["SUBSCRIPTION_VERIFIED_MODELS"]))
+    if not os.environ.get("DATABASE_URL"):
+        install(app, _owner_store,
+                json.loads(os.environ["SUBSCRIPTION_APPROVED_REFS"]),
+                json.loads(os.environ["SUBSCRIPTION_VERIFIED_MODELS"]))
+    else:
+        from manage.subscription_allowlist import PgAllowlist, parse_seed
+
+        def _subscription_seed():
+            refs = json.loads(os.environ.get("SUBSCRIPTION_APPROVED_REFS", "{}"))
+            models = json.loads(os.environ.get("SUBSCRIPTION_VERIFIED_MODELS", "[]"))
+            return parse_seed(refs, models) if refs or models else ({}, [])
+
+        install(app, _owner_store, policy=PgAllowlist(seed=_subscription_seed))
 
 # 2. 挂自建管理页
 from manage.routes import router as manage_router  # noqa: E402

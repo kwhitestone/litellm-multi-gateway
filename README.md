@@ -406,6 +406,20 @@ PaaS 默认提供 HTTPS（TLS 终止），无需自配证书。容器启动时�
 ./scripts/verify-image.sh   # 用 4002 端口 + 隔离 db，跑完自动清理
 ```
 
+## 订阅放行名单（共享 PostgreSQL）
+
+管理员使用 master 会话进入 `/manage/subscription`，在“订阅放行名单”面板操作：
+
+1. 先在密钥管理创建虚拟 Key，并显式指定 `codex_subscription-gpt-*` 模型；不限模型、管理员、被封禁和过期的 Key 不可放行。
+2. 在“现有可放行 Key”中选择并点击“放行所选 Key”；撤销时点击该 Key 旁的“撤销放行”。界面和审计不显示 Key 明文。
+3. 点击“读取账号可用模型”，从真实账号目录选取模型并放行；撤销模型也在该面板完成。实际可用模型始终是名单与 Key 自身授权模型的交集。
+
+保存后，所有使用同一 PostgreSQL 的新版 Pod 在后续请求鉴权时检查名单版本，立即采用变更，无需重启或发布。已开始的请求不被中断。内容缓存为 5 秒，但每次使用都核对数据库版本；数据库不可读时拒绝订阅请求，普通后端流量不依赖这份名单。空 Key 名单或空模型名单均无法发起订阅调用。
+
+`manage.subscription_allowlist` 是唯一真相源，`manage.subscription_allowlist_audit` 记录 master 会话、时间、来源 IP、动作和引用前 12 位或模型名称。`SUBSCRIPTION_APPROVED_REFS` / `SUBSCRIPTION_VERIFIED_MODELS` 仅在首次创建名单时导入，后续重启不会覆盖管理员的变更。
+
+首次升级时，须完成新旧镜像的蓝绿切换后再编辑名单；旧版 Pod 和回滚到旧镜像的 Pod 仍按环境变量鉴权，不能读取热更新名单。回滚前应核对环境变量是否符合期望的放行范围。只要配置 PostgreSQL，名单始终由 PG 管理，与 `SUBSCRIPTION_OWNER_DIR` 凭据存储方式无关；不配置数据库的文件模式使用静态名单。
+
 ## 常见问题
 
 - **Admin UI 502**：全局代理拦截了 localhost，放行 `127.0.0.1` 或关代理。

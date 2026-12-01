@@ -14,6 +14,7 @@ import ssl
 import threading
 import time
 import uuid
+from pathlib import Path
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -24,12 +25,18 @@ from litellm.llms.chatgpt.common_utils import (CHATGPT_API_BASE, CHATGPT_DEVICE_
                                                get_chatgpt_default_headers)
 
 from . import auth, subscription_pgstore as pgstore, subscription_proxy
+from .subscription_allowlist import AllowlistError
 
 def same_origin(request: Request):
     # SameSite=lax still admits sibling subdomains; browsers always send Sec-Fetch-Site.
     site = request.headers.get("sec-fetch-site")
     if site is not None and site not in ("same-origin", "none"):
         raise HTTPException(403, "cross-site request refused")
+    origin = request.headers.get("origin")
+    scheme = request.headers.get("x-forwarded-proto", request.url.scheme).split(",")[0].strip()
+    expected_origin = f"{scheme}://{request.url.netloc}"
+    if origin is not None and (scheme not in ("http", "https") or origin != expected_origin):
+        raise HTTPException(403, "cross-origin request refused")
 
 
 subscription_proxy.install()  # login + refresh egress; no-op without SUBSCRIPTION_HTTPS_PROXY
@@ -177,6 +184,10 @@ CODEX_CLIENT_VERSION = "0.167.2"
 
 @router.get("/api/subscription/models")
 def models():
+    return JSONResponse({"models": model_catalog()}, headers=NO_STORE)
+
+
+def model_catalog():
     """The logged-in account's real model catalog (slug + flags only); token stays in this process."""
     try:
         snap = pgstore.PgOwnerStore().snapshot()
@@ -193,7 +204,52 @@ def models():
         kind = _failure_kind(exc)[0]
         log.warning("subscription model list failed kind=%s", kind)
         raise HTTPException(502, "model list failed: " + kind) from None
-    return JSONResponse({"models": out}, headers=NO_STORE)
+    return out
+
+
+def allowlist_store(request):
+    store = getattr(request.app.state, "subscription_allowlist", None)
+    if store is None or not hasattr(store, "candidates"):
+        raise HTTPException(503, "subscription allowlist requires shared PostgreSQL")
+    return store
+
+
+@router.get("/api/subscription/allowlist")
+def allowlist_get(request: Request):
+    store = allowlist_store(request)
+    try:
+        policy = store.read()
+        body = {"version": policy.version, "keys": [{"ref": ref, "label": label}
+                for ref, label in policy.subjects.items()], "models": policy.models,
+                "candidates": store.candidates(), "audit": store.audit_rows()}
+    except Exception:
+        raise HTTPException(503, "subscription allowlist unavailable") from None
+    return JSONResponse(body, headers=NO_STORE)
+
+
+@router.post("/api/subscription/allowlist")
+def allowlist_change(request: Request, data: dict):
+    store = allowlist_store(request)
+    action = data.get("action")
+    ip = request.client.host if request.client else None
+    try:
+        if action == "add_key" and set(data) == {"action", "ref"}:
+            policy = store.add_key(data["ref"], "master-session", ip)
+        elif action == "remove_key" and set(data) == {"action", "ref"}:
+            policy = store.remove_key(data["ref"], "master-session", ip)
+        elif action == "add_model" and set(data) == {"action", "model"}:
+            policy = store.add_model(data["model"], model_catalog(), "master-session", ip)
+        elif action == "remove_model" and set(data) == {"action", "model"}:
+            policy = store.remove_model(data["model"], "master-session", ip)
+        else:
+            raise AllowlistError("invalid allowlist change")
+    except AllowlistError as exc:
+        raise HTTPException(exc.status, str(exc)) from None
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "subscription allowlist unavailable") from None
+    return JSONResponse({"version": policy.version}, headers=NO_STORE)
 
 
 @router.post("/api/subscription/disable")
@@ -228,4 +284,5 @@ st();setInterval(st,5000);setInterval(()=>{if(left>0){left--;tick();if(!left)st(
 
 @router.get("/subscription", response_class=HTMLResponse)
 def page():
-    return HTMLResponse(PAGE, headers=NO_STORE)
+    panel = Path(__file__).with_name("templates").joinpath("subscription_allowlist.html").read_text()
+    return HTMLResponse(PAGE + panel, headers=NO_STORE)

@@ -1,0 +1,65 @@
+<section aria-labelledby="allowlist-title">
+<h3 id="allowlist-title">订阅放行名单</h3>
+<p>保存后立即对后续请求生效，无需重启或发布。已开始的请求不受影响。空名单表示全部拒绝。</p>
+<p>Key 须先在密钥管理中创建，并明确限制为 codex_subscription-gpt-* 模型。新增放行模型不会扩大 Key 自身的模型权限。</p>
+<p id="allowlist-message" role="status"></p>
+<h4>已放行 Key</h4><ul id="allowlist-keys"></ul>
+<label>现有可放行 Key <select id="allowlist-candidates"></select></label>
+<button id="allowlist-add-key" type="button">放行所选 Key</button>
+<h4>已放行模型</h4><ul id="allowlist-models"></ul>
+<button id="allowlist-load-models" type="button">读取账号可用模型</button>
+<label>账号可用模型 <select id="allowlist-catalog"></select></label>
+<button id="allowlist-add-model" type="button">放行所选模型</button>
+<h4>最近变更记录</h4><pre id="allowlist-audit"></pre>
+<button id="allowlist-refresh" type="button">刷新名单</button>
+</section>
+<script>
+(() => {
+ const node = id => document.getElementById('allowlist-' + id);
+ const endpoint = '/manage/api/subscription/allowlist';
+ async function api(url, options) {
+  const response = await fetch(url, options);
+  if (response.redirected) throw new Error('管理会话已过期，请重新进入管理页。');
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.detail || '请求失败');
+  return body;
+ }
+ function error(problem) { node('message').textContent = problem.message; }
+ function option(select, value, label) {
+  const item = document.createElement('option'); item.value = value; item.textContent = label; select.append(item);
+ }
+ function row(list, label, action, field, value) {
+  const item = document.createElement('li'); item.textContent = label + ' ';
+  const button = document.createElement('button'); button.type = 'button'; button.textContent = '撤销放行';
+  button.onclick = () => change({action, [field]: value}); item.append(button); list.append(item);
+ }
+ async function refresh() {
+  const policy = await api(endpoint);
+  for (const name of ['keys', 'models', 'candidates']) node(name).replaceChildren();
+  for (const item of policy.keys) row(node('keys'), item.label + ' · ' + item.ref.slice(0,12), 'remove_key', 'ref', item.ref);
+  for (const model of policy.models) row(node('models'), model, 'remove_model', 'model', model);
+  for (const item of policy.candidates) {
+   if (item.eligible && !policy.keys.some(key => key.ref === item.ref)) option(node('candidates'), item.ref, item.label);
+  }
+  node('add-key').disabled = !node('candidates').options.length;
+  node('audit').textContent = policy.audit.map(item => [item.ts, item.actor, item.action, item.item, 'v' + item.version].join(' · ')).join('\n');
+  node('message').textContent = '当前版本 ' + policy.version + '；已同步。';
+ }
+ async function change(payload) {
+  try { await api(endpoint, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)}); await refresh(); }
+  catch (problem) { error(problem); }
+ }
+ node('add-key').onclick = () => change({action:'add_key', ref:node('candidates').value});
+ node('add-model').disabled = true;
+ node('add-model').onclick = () => change({action:'add_model', model:node('catalog').value});
+ node('load-models').onclick = async () => {
+  try {
+   const catalog = await api('/manage/api/subscription/models'); node('catalog').replaceChildren();
+   for (const item of catalog.models) if (/^gpt-[a-z0-9][a-z0-9.-]{0,95}$/.test(item.slug) && item.visibility === 'list' && item.supported_in_api) option(node('catalog'), item.slug, item.slug);
+   node('add-model').disabled = !node('catalog').options.length;
+  } catch (problem) { error(problem); }
+ };
+ node('refresh').onclick = () => refresh().catch(error);
+ refresh().catch(error);
+})();
+</script>

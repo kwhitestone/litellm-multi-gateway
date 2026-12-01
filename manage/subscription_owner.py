@@ -30,6 +30,7 @@ from litellm.proxy.common_utils.http_parsing_utils import _read_request_body
 
 from .subscription_transport import OwnerHTTP
 from .subscription_store import AccessSnapshot
+from .subscription_allowlist import StaticAllowlist, parse_seed, SLUG
 
 PUBLIC_PREFIX = "codex_subscription-"
 DEPLOYMENT_PREFIX = "subscription-owner-4002"
@@ -388,17 +389,38 @@ class OwnerRouter(litellm.Router):
         return await super()._aresponses_with_streaming_fallbacks(guarded, **kwargs)
 
 
-def install(app, store, approved, verified_models):
-    routes = model_routes(verified_models)
+def install(app, store, approved=None, verified_models=None, *, policy=None):
     if version("litellm") != "1.98.0" or user_api_key_auth in app.dependency_overrides:
         raise RuntimeError("unexpected gateway dependency configuration")
-    if (
-        set(approved) != LABELS
-        or any(not isinstance(v, str) or not re.fullmatch("[a-f0-9]{64}", v) for v in approved.values())
-        or len(set(approved.values())) != 3
-    ):
-        raise ValueError("expected three distinct approved key identity references")
-    subjects = {ref: label for label, ref in approved.items()}
+    if policy is None:
+        subjects, models = parse_seed(approved, verified_models)
+        policy = StaticAllowlist(subjects, models)
+    app.state.subscription_allowlist = policy
+
+    async def current_policy():
+        try:
+            return await anyio.to_thread.run_sync(policy.cached)
+        except Exception:
+            deny()
+
+    def eligible(identity):
+        role = str(identity.user_role or "").lower()
+        return (identity.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS
+                and identity.via_virtual_key and not identity.blocked and "admin" not in role
+                and bool(identity.models)
+                and all(isinstance(name, str) and name.startswith(PUBLIC_PREFIX)
+                        and SLUG.fullmatch(name[len(PUBLIC_PREFIX):]) for name in identity.models))
+
+    async def current_key_models(identity):
+        if not eligible(identity):
+            return ()
+        if not hasattr(policy, "key_models"):
+            return tuple(identity.models)
+        try:
+            models = await anyio.to_thread.run_sync(policy.key_models, identity.token)
+        except Exception:
+            deny()
+        return tuple(model for model in models if model in identity.models)
 
     # 1.98 also calls the Chat config during registration, pricing and selection.
     # Responses authenticates at validate_environment. Keep discovery credential-free.
@@ -424,14 +446,20 @@ def install(app, store, approved, verified_models):
         return body
 
     responses.ChatGPTResponsesAPIConfig.transform_responses_api_request = transform
-    router = OwnerRouter(store, routes)
+    routers = {}
+
+    def router_for(models):
+        if models not in routers:
+            router = OwnerRouter(store, model_routes(list(models)))
+            routers.clear()
+            routers[models] = router
+        return routers[models]
     native_route = processing.route_request
 
     async def authorize(**kwargs):
         identity = await user_api_key_auth(**kwargs)
         request = kwargs["request"]
         ref = hashlib.sha256((identity.token or "").encode()).hexdigest()
-        label = subjects.get(ref) if identity.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS else None
         header = request.headers.get("authorization", "")
         path = request.url.path
         data = await _read_request_body(request)
@@ -439,10 +467,17 @@ def install(app, store, approved, verified_models):
         aliases = identity.aliases or {}
         target = aliases.get(model, model) if isinstance(model, str) else None
         private = protected(model) or protected(target)
-        if label in LABELS and request.method == "GET" and path in ("/v1/models", "/models"):
+        restricted = eligible(identity)
+        snapshot = await current_policy() if private or restricted else None
+        label = snapshot.subjects.get(ref) if snapshot and eligible(identity) else None
+        key_models = await current_key_models(identity) if label else ()
+        if label and not key_models:
+            deny()
+        routes = model_routes(list(snapshot.models)) if snapshot and snapshot.models else {}
+        if label and request.method == "GET" and path in ("/v1/models", "/models"):
             # This key is entitled only to the subscription, including in discovery.
-            identity = identity.model_copy(update={"models": list(routes), "aliases": {}})
-        elif private or label in LABELS:
+            identity = identity.model_copy(update={"aliases": {}})
+        elif private or label:
             if not (
                 label
                 and identity.via_virtual_key
@@ -451,6 +486,8 @@ def install(app, store, approved, verified_models):
                 and request.method == "POST"
                 and target == model
                 and model in routes
+                and model in identity.models
+                and model in key_models
             ):
                 deny()
             if not (
@@ -501,7 +538,7 @@ def install(app, store, approved, verified_models):
         safe = {"model": grant.model, "input": items or messages}
         if instructions and items:
             safe["instructions"] = instructions
-        call = await native_route(safe, router, None, "aresponses", grant.identity)
+        call = await native_route(safe, await checked_router(grant), None, "aresponses", grant.identity)
         result = await call
         if result.status != "completed":
             raise HTTPException(502, "subscription Chat did not complete")
@@ -517,6 +554,15 @@ def install(app, store, approved, verified_models):
             encoding=None,
         )
 
+    async def checked_router(grant):
+        snapshot = await current_policy()
+        reference = hashlib.sha256((grant.identity.token or "").encode()).hexdigest()
+        if (not eligible(grant.identity) or reference not in snapshot.subjects
+                or grant.model not in {PUBLIC_PREFIX + slug for slug in snapshot.models}
+                or grant.model not in await current_key_models(grant.identity)):
+            deny()
+        return router_for(snapshot.models)
+
     async def route(data, llm_router, user_model, route_type, user_api_key_dict=None):
         grant = permit.get()
         if grant is not None:
@@ -530,7 +576,7 @@ def install(app, store, approved, verified_models):
             if route_type == "acompletion":
                 return chat_call(data, grant)
             safe = {"model": grant.model, **request_options(data)}
-            return await native_route(safe, router, None, route_type, user_api_key_dict)
+            return await native_route(safe, await checked_router(grant), None, route_type, user_api_key_dict)
         if protected(data.get("model")):
             deny()
         return await native_route(data, llm_router, user_model, route_type, user_api_key_dict)
@@ -540,11 +586,11 @@ def install(app, store, approved, verified_models):
 
     async def visible_models(**kwargs):
         identity = kwargs["user_api_key_dict"]
-        if (
-            identity.via_virtual_key
-            and hashlib.sha256((identity.token or "").encode()).hexdigest() in subjects
-        ):
-            return list(routes)
+        if eligible(identity):
+            snapshot = await current_policy()
+            if hashlib.sha256((identity.token or "").encode()).hexdigest() in snapshot.subjects:
+                key_models = await current_key_models(identity)
+                return [PUBLIC_PREFIX + slug for slug in snapshot.models if PUBLIC_PREFIX + slug in key_models]
         models = await native_models(**kwargs)
         aliases = identity.aliases or {}
         return [name for name in models if not protected(name) and not protected(aliases.get(name))]
