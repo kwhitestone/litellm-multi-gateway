@@ -9,14 +9,17 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from importlib.metadata import version
 
+import anyio
+import httpx
 import litellm
 from fastapi import HTTPException
+from litellm.completion_extras.litellm_responses_transformation.handler import responses_api_bridge
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
 from litellm.llms.chatgpt.chat import transformation as chat
 from litellm.llms.chatgpt.common_utils import CHATGPT_API_BASE
 from litellm.llms.chatgpt.responses import transformation as responses
+from litellm.responses.sse_output_recovery import record_output_item_chunk, record_output_text_chunk
 from litellm.proxy import common_request_processing as processing
-from litellm.proxy import proxy_server as proxy
 from litellm.proxy import utils as proxy_utils
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -24,12 +27,11 @@ from litellm.proxy.common_utils.http_parsing_utils import _read_request_body
 
 from .subscription_store import OwnerStore
 
-PUBLIC = "codex_subscription-gpt-5.3-codex"
-PROVIDER = "chatgpt/gpt-5.3-codex"
-DEPLOYMENT = "subscription-owner-4002"
-SELECTORS = frozenset((PUBLIC, PROVIDER, DEPLOYMENT))
+PUBLIC_PREFIX = "codex_subscription-"
+DEPLOYMENT_PREFIX = "subscription-owner-4002"
 LABELS = {"lbw-key", "djq-key", "wyl-key"}
 CREATES = {"/responses", "/v1/responses", "/openai/v1/responses"}
+CHATS = {"/v1/chat/completions", "/chat/completions"}
 permit = ContextVar("subscription_request", default=None)
 credential = ContextVar("subscription_credential", default=None)
 
@@ -38,7 +40,10 @@ credential = ContextVar("subscription_credential", default=None)
 class Grant:
     identity: UserAPIKeyAuth
     subject: str
+    model: str
+    route_type: str
     active: bool = True
+    upstream: httpx.Response | None = None
 
 
 @dataclass
@@ -71,34 +76,194 @@ class ScopedAuth:
 
 
 def protected(model):
-    return isinstance(model, str) and (model in SELECTORS or model.startswith("chatgpt/"))
+    return isinstance(model, str) and model.startswith((PUBLIC_PREFIX, DEPLOYMENT_PREFIX, "chatgpt/"))
 
 
-def private_input(data):
-    value = data.get("input")
-    if isinstance(value, str):
-        return value
-    if isinstance(value, list) and all(
-        isinstance(item, dict)
-        and set(item) <= {"role", "content"}
-        and item.get("role") in ("user", "assistant", "system", "developer")
-        and isinstance(item.get("content"), str)
-        for item in value
+def model_routes(slugs):
+    if (
+        not isinstance(slugs, list)
+        or not slugs
+        or any(not isinstance(s, str) or not re.fullmatch(r"gpt-[a-z0-9][a-z0-9.-]{0,95}", s) for s in slugs)
+        or len(set(slugs)) != len(slugs)
     ):
-        return value
-    raise HTTPException(400, "subscription candidate requires text input")
+        raise ValueError("expected an explicit list of distinct verified GPT model names")
+    return {PUBLIC_PREFIX + s: ("chatgpt/" + s, DEPLOYMENT_PREFIX + "-" + s) for s in slugs}
+
+
+def text_content(value, allowed):
+    return isinstance(value, str) or (
+        isinstance(value, list)
+        and all(
+            isinstance(part, dict)
+            and set(part) <= {"type", "text", "annotations"}
+            and part.get("type") in allowed
+            and isinstance(part.get("text"), str)
+            and ("annotations" not in part or part["annotations"] == [])
+            for part in value
+        )
+    )
+
+
+def input_item(item):
+    if not isinstance(item, dict):
+        return False
+    kind = item.get("type", "message")
+    if kind == "message":
+        return (
+            set(item) <= {"type", "role", "content", "id", "status", "phase"}
+            and item.get("role") in ("user", "assistant", "system", "developer")
+            and text_content(item.get("content"), ("input_text", "output_text"))
+        )
+    if kind == "function_call":
+        return set(item) <= {"type", "id", "call_id", "name", "arguments", "status"} and all(
+            isinstance(item.get(k), str) for k in ("name", "call_id", "arguments")
+        )
+    if kind == "function_call_output":
+        return (
+            set(item) <= {"type", "id", "call_id", "output", "status"}
+            and isinstance(item.get("call_id"), str)
+            and text_content(item.get("output"), ("input_text",))
+        )
+    if kind == "reasoning":
+        return (
+            set(item) <= {"type", "id", "encrypted_content", "summary", "status"}
+            and isinstance(item.get("encrypted_content"), str)
+            and text_content(item.get("summary"), ("summary_text",))
+        )
+    return False
+
+
+def function_tool(tool):
+    return (
+        isinstance(tool, dict)
+        and tool.get("type") == "function"
+        and set(tool) <= {"type", "name", "description", "parameters", "strict"}
+        and isinstance(tool.get("name"), str)
+        and bool(tool["name"])
+        and isinstance(tool.get("parameters", {}), dict)
+        and isinstance(tool.get("description", ""), str)
+        and isinstance(tool.get("strict", False), bool)
+    )
+
+
+OPTIONS = {
+    "input",
+    "instructions",
+    "stream",
+    "tools",
+    "tool_choice",
+    "store",
+    "reasoning",
+    "include",
+    "parallel_tool_calls",
+    "text",
+}
+
+
+def request_options(data):
+    options = {k: data[k] for k in OPTIONS if k in data}
+    value = options.get("input")
+    tools = options.get("tools", [])
+    choice = options.get("tool_choice", "auto")
+    reasoning = options.get("reasoning", {})
+    text = options.get("text", {})
+    if not (
+        isinstance(options.get("parallel_tool_calls", False), bool)
+        and isinstance(text, dict)
+        and set(text) <= {"verbosity", "format"}
+        and text.get("verbosity", "medium") in ("low", "medium", "high")
+        and text.get("format", {"type": "text"}) == {"type": "text"}
+        and (isinstance(value, str) or isinstance(value, list) and all(input_item(i) for i in value))
+        and isinstance(options.get("instructions", ""), str)
+        and isinstance(options.get("stream", False), bool)
+        and options.get("store", False) is False
+        and options.get("include", []) in ([], ["reasoning.encrypted_content"])
+        and isinstance(reasoning, dict)
+        and set(reasoning) <= {"effort", "summary"}
+        and all(isinstance(v, str) for v in reasoning.values())
+        and isinstance(tools, list)
+        and all(function_tool(t) for t in tools)
+        and (
+            choice in ("auto", "none", "required")
+            or isinstance(choice, dict)
+            and set(choice) == {"type", "name"}
+            and choice["type"] == "function"
+            and any(t["name"] == choice["name"] for t in tools)
+        )
+    ):
+        raise HTTPException(400, "unsupported subscription request options")
+    return options
+
+
+def chat_messages(data):
+    messages = data.get("messages")
+    if not (
+        data.get("stream", False) is False
+        and isinstance(messages, list)
+        and messages
+        and all(
+            isinstance(m, dict)
+            and set(m) == {"role", "content"}
+            and m["role"] in ("system", "developer", "user", "assistant")
+            and isinstance(m["content"], str)
+            for m in messages
+        )
+    ):
+        raise HTTPException(400, "subscription Chat supports non-streaming text messages")
+    return messages
+
+
+TERMINALS = {"response.completed", "response.incomplete", "response.failed"}
+
+
+async def terminal_events(source):
+    # LiteLLM 1.98's Responses iterator owns an httpx.Response but has no aclose.
+    # Stop on the protocol terminal even if the backend keeps the socket open.
+    items = {}
+    texts = {}
+    try:
+        async for event in source:
+            if event.type == "response.output_item.done":
+                record_output_item_chunk(event.model_dump(exclude_unset=True), items)
+            elif event.type == "response.output_text.done":
+                record_output_text_chunk(event.model_dump(exclude_unset=True), items, texts)
+            elif event.type in TERMINALS:
+                if event.response.status != event.type.split(".")[1]:
+                    raise ValueError("invalid terminal state")
+                if not event.response.output and (items or texts):
+                    event.response = (
+                        source.responses_api_provider_config._build_completed_response_from_chunk(
+                            event.model_dump(exclude_unset=True), {**texts, **items}
+                        )
+                    )
+                yield event
+                return
+            yield event
+    except Exception:
+        # 1.98 records the typed failure (including usage) before raising for fallback.
+        # Retain its terminal envelope while replacing the upstream diagnostic.
+        failed = source.completed_response
+        if failed is not None and failed.type == "response.failed" and failed.response.status == "failed":
+            payload = failed.model_dump(exclude_unset=True)
+            payload["response"]["error"] = {"code": "server_error", "message": "subscription upstream failed"}
+            yield type(failed).model_validate(payload)
+            return
+        raise RuntimeError("subscription upstream interrupted") from None
+    raise RuntimeError("subscription upstream missing terminal response")
 
 
 class OwnerRouter(litellm.Router):
-    def __init__(self, store):
+    def __init__(self, store, routes):
+        self.routes = routes
         self.store = store
         super().__init__(
             model_list=[
                 {
-                    "model_name": PUBLIC,
-                    "litellm_params": {"model": PROVIDER},
-                    "model_info": {"id": DEPLOYMENT, "mode": "responses"},
+                    "model_name": public,
+                    "litellm_params": {"model": provider},
+                    "model_info": {"id": deployment, "mode": "responses"},
                 }
+                for public, (provider, deployment) in routes.items()
             ],
             num_retries=0,
             max_fallbacks=0,
@@ -114,25 +279,19 @@ class OwnerRouter(litellm.Router):
             if (
                 grant is None
                 or not grant.active
-                or selected["model"] != PROVIDER
-                or selected["model_info"]["id"] != DEPLOYMENT
+                or self.routes.get(grant.model) != (selected.get("model"), selected["model_info"]["id"])
             ):
                 deny()
+            provider, deployment = self.routes[grant.model]
             # Construct provider kwargs after selection. None of the request's route,
             # credentials, callbacks, cache controls or destination headers cross here.
             lease = CredentialLease(self.store)
             context = credential.set(lease)
             try:
-                logger = logging.getLogger(__name__)
-                logger.log(
-                    logging.WARNING if grant.subject == "master" else logging.INFO,
-                    "subscription dispatch subject=%s",
-                    grant.subject,
-                )
+                logging.getLogger(__name__).info("subscription dispatch subject=%s", grant.subject)
                 result = await original_function(
-                    model=PROVIDER,
-                    input=selected["input"],
-                    instructions=selected.get("instructions"),
+                    model=provider,
+                    **request_options(selected),
                     api_base=CHATGPT_API_BASE,
                     caching=False,
                     cache={"no-cache": True, "no-store": True},
@@ -141,21 +300,17 @@ class OwnerRouter(litellm.Router):
                         "user_api_key_alias": grant.subject,
                         "user_api_key_user_id": grant.identity.user_id,
                         "user_api_key_team_id": grant.identity.team_id,
-                        "model_info": {"id": DEPLOYMENT},
+                        "model_info": {"id": deployment},
                     },
                 )
-                if not hasattr(result, "__aiter__"):
-                    return result
-                # The native Codex backend always streams, even for a non-streaming
-                # client. Consume its terminal event before leaving the authorized call.
-                try:
-                    async for event in result:
-                        if event.type == "response.completed":
-                            return event.response
-                finally:
-                    if hasattr(result, "aclose"):
-                        await result.aclose()
-                raise RuntimeError("missing terminal response")
+                lease.store = None
+                grant.upstream = result.response
+                events = terminal_events(result)
+                if selected.get("stream"):
+                    return events
+                async for event in events:
+                    if event.type in TERMINALS:
+                        return event.response
             except Exception:  # noqa: BLE001 - upstream errors can include credential material
                 raise HTTPException(502, "subscription upstream failed") from None
             finally:
@@ -165,7 +320,8 @@ class OwnerRouter(litellm.Router):
         return await super()._aresponses_with_streaming_fallbacks(guarded, **kwargs)
 
 
-def install(app, directory, approved):
+def install(app, directory, approved, verified_models):
+    routes = model_routes(verified_models)
     if version("litellm") != "1.98.0" or user_api_key_auth in app.dependency_overrides:
         raise RuntimeError("unexpected gateway dependency configuration")
     if (
@@ -185,22 +341,31 @@ def install(app, directory, approved):
     responses.Authenticator = ScopedAuth
     chat.Authenticator = ScopedAuth
     chat.ChatGPTConfig._get_openai_compatible_provider_info = provider_info
-    router = OwnerRouter(store)
+    # The pinned ChatGPT transform forces store=false/stream=true and drops two
+    # ordinary Responses fields used by Codex. Preserve just their validated values.
+    native_transform = responses.ChatGPTResponsesAPIConfig.transform_responses_api_request
+
+    def transform(self, model, input, response_api_optional_request_params, litellm_params, headers):
+        body = native_transform(
+            self, model, input, response_api_optional_request_params, litellm_params, headers
+        )
+        lease = credential.get()
+        if lease is not None and lease.store is not None:
+            for field in ("parallel_tool_calls", "text"):
+                if field in response_api_optional_request_params:
+                    body[field] = response_api_optional_request_params[field]
+        return body
+
+    responses.ChatGPTResponsesAPIConfig.transform_responses_api_request = transform
+    router = OwnerRouter(store, routes)
     native_route = processing.route_request
 
     async def authorize(**kwargs):
         identity = await user_api_key_auth(**kwargs)
         request = kwargs["request"]
         ref = hashlib.sha256((identity.token or "").encode()).hexdigest()
-        label = subjects.get(ref)
+        label = subjects.get(ref) if identity.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS else None
         header = request.headers.get("authorization", "")
-        if (
-            identity.api_key == LITELLM_PROXY_MASTER_KEY_ALIAS
-            and isinstance(proxy.master_key, str)
-            and header.startswith("Bearer ")
-            and secrets.compare_digest(header[7:].encode(), proxy.master_key.encode())
-        ):
-            label = "master"
         path = request.url.path
         data = await _read_request_body(request)
         model = data.get("model") if isinstance(data, dict) else None
@@ -209,43 +374,81 @@ def install(app, directory, approved):
         private = protected(model) or protected(target)
         if label in LABELS and request.method == "GET" and path in ("/v1/models", "/models"):
             # This key is entitled only to the subscription, including in discovery.
-            identity = identity.model_copy(update={"models": [PUBLIC], "aliases": {}})
+            identity = identity.model_copy(update={"models": list(routes), "aliases": {}})
         elif private or label in LABELS:
             if not (
                 label
                 and identity.via_virtual_key
                 and not identity.blocked
-                and path in CREATES
+                and path in CREATES | CHATS
                 and request.method == "POST"
-                and target == PUBLIC
-                and model == PUBLIC
+                and target == model
+                and model in routes
             ):
                 deny()
-            if label != "master" and not (
+            if not (
                 header.startswith("Bearer sk-")
                 and secrets.compare_digest(
                     hashlib.sha256(header[7:].encode()).hexdigest(), identity.token or ""
                 )
             ):
                 deny()
-            if (
-                set(data) - {"model", "input", "instructions", "stream"}
-                or data.get("stream", False) is not False
-            ):
+            allowed = (
+                {"messages", "stream"} if path in CHATS else OPTIONS | {"prompt_cache_key", "client_metadata"}
+            )
+            if set(data) - (allowed | {"model"}):
                 raise HTTPException(400, "unsupported subscription request options")
-            private_input(data)
-            if "instructions" in data and not isinstance(data["instructions"], str):
-                raise HTTPException(400, "invalid instructions")
-        grant = Grant(identity, label) if private and label else None
+            if path in CHATS:
+                chat_messages(data)
+            else:
+                # Codex attaches conversation hints even for stateless requests. Never
+                # propagate them into LiteLLM cache keys, routing metadata or headers.
+                metadata = data.get("client_metadata", {})
+                if not (
+                    isinstance(data.get("prompt_cache_key", ""), str)
+                    and isinstance(metadata, dict)
+                    and all(isinstance(v, str) for v in metadata.values())
+                ):
+                    raise HTTPException(400, "invalid client hints")
+                request_options(data)
+        route_type = "acompletion" if path in CHATS else "aresponses"
+        grant = Grant(identity, label, model, route_type) if private and label else None
         token = permit.set(grant)
         try:
             yield identity
         finally:
+            permit.reset(token)
             if grant is not None:
                 grant.active = False
-            permit.reset(token)
+                upstream, grant.upstream = grant.upstream, None
+                if upstream is not None:
+                    with anyio.CancelScope(shield=True):
+                        await upstream.aclose()
 
     authorize.__signature__ = inspect.signature(user_api_key_auth, eval_str=True)
+
+    async def chat_call(data, grant):
+        messages = chat_messages(data)
+        bridge = responses_api_bridge.transformation_handler
+        items, instructions = bridge.convert_chat_completion_messages_to_responses_api(messages)
+        safe = {"model": grant.model, "input": items or messages}
+        if instructions and items:
+            safe["instructions"] = instructions
+        call = await native_route(safe, router, None, "aresponses", grant.identity)
+        result = await call
+        if result.status != "completed":
+            raise HTTPException(502, "subscription Chat did not complete")
+        return bridge.transform_response(
+            model=grant.model,
+            raw_response=result,
+            model_response=litellm.ModelResponse(),
+            logging_obj=data.get("litellm_logging_obj"),
+            request_data=safe,
+            messages=messages,
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
 
     async def route(data, llm_router, user_model, route_type, user_api_key_dict=None):
         grant = permit.get()
@@ -253,11 +456,13 @@ def install(app, directory, approved):
             if (
                 not grant.active
                 or user_api_key_dict is not grant.identity
-                or route_type != "aresponses"
-                or data.get("model") != PUBLIC
+                or route_type != grant.route_type
+                or data.get("model") != grant.model
             ):
                 deny()
-            safe = {"model": PUBLIC, "input": private_input(data), "instructions": data.get("instructions")}
+            if route_type == "acompletion":
+                return chat_call(data, grant)
+            safe = {"model": grant.model, **request_options(data)}
             return await native_route(safe, router, None, route_type, user_api_key_dict)
         if protected(data.get("model")):
             deny()
@@ -272,7 +477,7 @@ def install(app, directory, approved):
             identity.via_virtual_key
             and hashlib.sha256((identity.token or "").encode()).hexdigest() in subjects
         ):
-            return [PUBLIC]
+            return list(routes)
         models = await native_models(**kwargs)
         aliases = identity.aliases or {}
         return [name for name in models if not protected(name) and not protected(aliases.get(name))]

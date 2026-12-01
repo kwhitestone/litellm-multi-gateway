@@ -102,7 +102,8 @@ if os.environ.get("SUBSCRIPTION_OWNER_DIR"):
     from pathlib import Path
     from manage.subscription_owner import install
     install(app, Path(os.environ["SUBSCRIPTION_OWNER_DIR"]),
-            json.loads(os.environ["SUBSCRIPTION_APPROVED_REFS"]))
+            json.loads(os.environ["SUBSCRIPTION_APPROVED_REFS"]),
+            json.loads(os.environ["SUBSCRIPTION_VERIFIED_MODELS"]))
 
 # 2. 挂自建管理页
 from manage.routes import router as manage_router  # noqa: E402

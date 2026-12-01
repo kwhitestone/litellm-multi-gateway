@@ -19,6 +19,7 @@ Path(os.environ["BACKENDS_PATH"]).write_text("backends: {}\n")
 if sys.argv[1] == "owner":
     os.environ.update(
         SUBSCRIPTION_OWNER_DIR=str(root),
+        SUBSCRIPTION_VERIFIED_MODELS=json.dumps(["gpt-fixture-a"]),
         SUBSCRIPTION_APPROVED_REFS=json.dumps(
             {name: hashlib.sha256(name.encode()).hexdigest() for name in ("lbw-key", "djq-key", "wyl-key")}
         ),

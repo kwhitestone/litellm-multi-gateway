@@ -5,6 +5,7 @@ import base64
 import json
 import logging
 import secrets
+import sys
 import tempfile
 import time
 from collections import Counter
@@ -22,9 +23,9 @@ from litellm.proxy._types import (
     hash_token,
 )
 
-PUBLIC = "codex_subscription-gpt-5.3-codex"
-PROVIDER = "chatgpt/gpt-5.3-codex"
-DEPLOYMENT = "subscription-owner-4002"
+PUBLIC = "codex_subscription-gpt-fixture-a"
+PROVIDER = "chatgpt/gpt-fixture-a"
+DEPLOYMENT = "subscription-owner-4002-gpt-fixture-a"
 LEGACY = "legacy-control"
 LABELS = ("lbw-key", "djq-key", "wyl-key")
 
@@ -88,10 +89,10 @@ async def main():
         keys[name] = secret
         entry = UserAPIKeyAuth(api_key=secret, models=models, **kw)
         entries[name] = entry
-        proxy.user_api_key_cache.set_cache(key=hash_token(secret), value=entry)
+        proxy.user_api_key_cache.set_cache(key=hash_token(secret), value=entry, ttl=3600)
 
     for label in LABELS:
-        issue_fixture(label, [PUBLIC], key_alias=label, user_id="fixture-user", team_id="fixture-team")
+        issue_fixture(label, [PUBLIC, "codex_subscription-gpt-fixture-b"], key_alias=label, user_id="fixture-user", team_id="fixture-team")
     issue_fixture("wide", [], key_alias="lbw-key")
     for row in base["keys"]:
         uid = row["user"]
@@ -136,6 +137,7 @@ async def main():
     owner_subjects = []
     failing = set()
 
+    bodies = []
     expected_access = "fixture"
 
     async def wire(self, request, **kwargs):
@@ -144,14 +146,20 @@ async def main():
                 request.headers["authorization"] == "Bearer " + expected_access
                 and request.headers["chatgpt-account-id"] == "fixture"
             )
-            from manage.subscription_owner import permit
+            from manage.subscription_owner import credential, permit
 
             grant = permit.get()
+            assert request.url.path == "/backend-api/codex/responses"
             assert grant.active
             current, label = grant.identity, grant.subject
-            assert current.token == entries[label].token if label in entries else label == "master"
+            assert label in LABELS and current.token == entries[label].token
             owner_subjects.append(label)
             attempts.append("private")
+            if client_suite:
+                from client_wire import Body
+                body = Body(json.loads(request.content), credential.get())
+                bodies.append(body)
+                return httpx.Response(200, stream=body, request=request, headers={"content-type": "text/event-stream"})
         elif request.url.host == "legacy.invalid":
             attempts.append("legacy")
         else:
@@ -278,10 +286,15 @@ async def main():
                         decisions[(row["ref"], selector)] = (r.status_code, tuple(transport_paths[start:]))
                 return decisions
 
-            before = await compare_routes()
+            client_suite = sys.argv[1:2] == ["client"]
+            before = {} if client_suite else await compare_routes()
             from manage.subscription_owner import install
 
-            install(proxy.app, root, {k: hash_token(hash_token(keys[k])) for k in LABELS})
+            install(proxy.app, root, {k: hash_token(hash_token(keys[k])) for k in LABELS}, ["gpt-fixture-a", "gpt-fixture-b"])
+            if client_suite:
+                from client import check
+                await check(app, keys, PUBLIC, bodies, attempts, sys.argv[2:])
+                return
             after = await compare_routes()
             assert before == after
             observations["legacy_differential"] = {
@@ -292,14 +305,14 @@ async def main():
             }
             assert sum(bool(trace) for _, trace in before.values()) > 0
             attempts.clear()
-            for label in (*LABELS, "master"):
+            for label in LABELS:
                 r = await call(label)
                 assert r.status_code == 200 and r.json()["output"][0]["content"][0]["text"] == "ok", (
                     label,
                     r.status_code,
                 )
-            assert attempts == ["private"] * 4 and owner_subjects == [*LABELS, "master"]
-            observations["owner_responses"] = {label: 1 for label in (*LABELS, "master")}
+            assert attempts == ["private"] * 3 and owner_subjects == list(LABELS)
+            observations["owner_responses"] = {label: 1 for label in LABELS}
             observations["legacy_by_ref"] = {
                 row["ref"]: [
                     {"input": selector, "status": status, "transport": [list(t) for t in trace]}
@@ -414,7 +427,7 @@ async def main():
                 {"fallbacks": [LEGACY]},
                 {"background": True},
                 {"user_config": {}},
-                {"stream": True},
+                {"stream": "true"},
                 {"cache": {"no-cache": False}},
                 {"metadata": {"disable_global_guardrails": True}},
             ):
@@ -423,7 +436,7 @@ async def main():
                 observations.setdefault("option_status", {})[next(iter(options))] = r.status_code
             for who in LABELS:
                 listing = await app.get("/v1/models", headers={"Authorization": "Bearer " + keys[who]})
-                assert listing.status_code == 200 and [m["id"] for m in listing.json()["data"]] == [PUBLIC]
+                assert listing.status_code == 200 and [m["id"] for m in listing.json()["data"]] == [PUBLIC, "codex_subscription-gpt-fixture-b"]
             assert attempts[start:] == []
             observations["private_options_denied"] = 6
             # Inject a legacy outage into the real Router and observe its concrete
@@ -548,15 +561,25 @@ async def main():
                 httpx.Client(transport=httpx.MockTransport(refresh)) as oauth,
                 patch.object(native, "_get_httpx_client", return_value=oauth),
             ):
-                concurrent = await asyncio.gather(*(call(label) for label in LABELS * 4))
-            assert all(
-                r.status_code == 200 and r.json()["output"][0]["content"][0]["text"] == "ok"
-                for r in concurrent
-            )
+                concurrent = await asyncio.gather(*(
+                    call(label, extra={"stream": i % 2 == 0}) for i, label in enumerate(LABELS * 4)
+                ))
+            for i, response in enumerate(concurrent):
+                assert response.status_code == 200
+                if i % 2 == 0:
+                    frames = [line[6:] for line in response.text.splitlines() if line.startswith("data: ")]
+                    assert frames[-1] == "[DONE]"
+                    terminal = json.loads(frames[-2])
+                    assert terminal["type"] == "response.completed"
+                    output = terminal["response"]["output"]
+                else:
+                    output = response.json()["output"]
+                assert output[0]["content"][0]["text"] == "ok"
             assert len(rotations) == 1 and attempts[start:] == ["private"] * 12
             assert json.loads(record.read_text())["refresh_token"] == "rotated"
             observations["concurrent_asgi"] = {
                 "requests": 12,
+                "streaming": 6,
                 "oauth_refresh": len(rotations),
                 "upstream": 12,
                 "rotation_persisted": True,
