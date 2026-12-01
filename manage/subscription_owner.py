@@ -518,7 +518,7 @@ class OwnerRouter(litellm.Router):
                     if event.type in TERMINALS:
                         return event.response
             except Exception:  # noqa: BLE001 - upstream errors can include credential material
-                if grant.http_status in (429, 503) and grant.error and "headers" in grant.error:
+                if grant.http_status in (429, 503) and grant.error:
                     raise HTTPException(grant.http_status, grant.error["code"]) from None
                 raise HTTPException(502, "subscription upstream failed") from None
             finally:

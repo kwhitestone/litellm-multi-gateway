@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from unittest.mock import patch
 
 import litellm
@@ -110,11 +111,20 @@ async def check(app, keys, model, bodies, attempts, stages):
         )
         assert bodies[-1].closed.is_set()
         for mode, code in (("eof", "upstream_premature_eof"), ("reset", "upstream_read_error"),
-                           ("malformed", "upstream_decode_error"), ("untyped", "upstream_decode_error"),
+                           ("encoding", "upstream_decode_error"), ("conflict", "upstream_decode_error"), ("malformed", "upstream_decode_error"), ("untyped", "upstream_decode_error"),
                            ("overload", "server_is_overloaded"), ("bad_retry", "server_is_overloaded")):
             before = len(attempts)
-            wire = await app.post("/v1/responses", headers={"Authorization": "Bearer " + keys["lbw-key"]},
-                                  json={"model": model, "input": mode, "stream": True})
+            with patch.object(logging.getLogger("uvicorn.error"), "info") as logs:
+                wire = await app.post("/v1/responses", headers={"Authorization": "Bearer " + keys["lbw-key"],
+                                      "X-Request-ID": "private-fixture-diagnostic", "X-Kong-Request-ID": "spoof"},
+                                      json={"model": model, "input": mode, "stream": True})
+            rows = [json.loads(c.args[1]) for c in logs.call_args_list if c.args[0] == "subscription_terminal %s"]
+            assert len(rows) == 1 and "private-fixture-diagnostic" not in str(rows)
+            receipt = rows[0]
+            assert receipt["request_id"] == wire.headers["x-request-id"] and "x-kong-request-id" not in wire.headers
+            assert receipt["upstream_request_id"] == "req-0123456789abcdef0123456789abcdef"
+            assert receipt["status"] == "failed" and receipt["error_code"] == code and receipt["downstream_finished"]
+            assert receipt["retry_after"] == ("308" if mode == "overload" else None)
             assert wire.status_code == 200 and "private-fixture-diagnostic" not in wire.text
             frames = [json.loads(line[6:]) for line in wire.text.splitlines()
                       if line.startswith("data: ") and line[6:] != "[DONE]"]
@@ -132,17 +142,24 @@ async def check(app, keys, model, bodies, attempts, stages):
                 assert "retry-after" not in wire.text
             else:
                 assert terminal["response"].get("usage") is None
-        rate = await app.post("/v1/responses", headers={"Authorization": "Bearer " + keys["lbw-key"]},
-                              json={"model": model, "input": "rate_http", "stream": True})
-        assert rate.status_code == 429 and rate.headers["retry-after"] == "12"
-        assert "private-fixture-diagnostic" not in rate.text
+        for mode in ("rate_http", "rate_http_missing", "rate_http_invalid", "busy_http"):
+            before = len(attempts)
+            rate = await app.post("/v1/responses", headers={"Authorization": "Bearer " + keys["lbw-key"]},
+                                  json={"model": model, "input": mode, "stream": True})
+            assert rate.status_code == (503 if mode == "busy_http" else 429)
+            assert rate.headers.get("retry-after") == ("12" if mode == "rate_http" else None)
+            assert "private-fixture-diagnostic" not in rate.text and attempts[before:] == ["private"]
         events = await consume(sdk, model=model, input="incomplete")
         assert (
             events[-1].type == "response.incomplete"
             and events[-1].response.incomplete_details.reason == "max_output_tokens"
         )
         for mode in ("cancel", "cancel_initial"):
-            await disconnect(app, keys["lbw-key"], model, bodies, mode)
+            with patch.object(logging.getLogger("uvicorn.error"), "info") as logs:
+                await disconnect(app, keys["lbw-key"], model, bodies, mode)
+            rows = [json.loads(c.args[1]) for c in logs.call_args_list if c.args[0] == "subscription_terminal %s"]
+            assert len(rows) == 1 and rows[0]["status"] == "cancelled"
+            assert rows[0]["cancel_source"] == "client_disconnect"
         async with asyncio.timeout(10):
             events = await consume(sdk, model=model, input="hold_after_terminal")
         assert events[-1].type == "response.completed" and bodies[-1].closed.is_set()

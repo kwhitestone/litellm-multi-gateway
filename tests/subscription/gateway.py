@@ -161,8 +161,10 @@ async def main():
             if client_suite:
                 from client_wire import Body
                 data = json.loads(request.content)
-                if data["input"] == "rate_http":
-                    return httpx.Response(429, headers={"Retry-After": "12"}, text="private-fixture-diagnostic")
+                if data["input"] in ("rate_http", "rate_http_missing", "rate_http_invalid", "busy_http"):
+                    headers = {"rate_http": {"Retry-After": "12"}, "rate_http_invalid": {"Retry-After": "-1"}}.get(data["input"], {})
+                    return httpx.Response(503 if data["input"] == "busy_http" else 429,
+                                          headers=headers, text="private-fixture-diagnostic")
                 body = Body(data, credential.get())
                 bodies.append(body)
                 return httpx.Response(200, stream=body, request=request, headers={"content-type": "text/event-stream", "x-request-id": "req-0123456789abcdef0123456789abcdef"})

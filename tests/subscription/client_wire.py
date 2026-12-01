@@ -144,8 +144,15 @@ class Body(httpx.AsyncByteStream):
                                   response=dict(active, status="failed", error=error, usage=USAGE))):
                         yield ("data: " + json.dumps(frame) + "\n\n").encode()
                     return
+                if mode == "encoding":
+                    raise httpx.DecodingError("private-fixture-diagnostic")
                 if mode == "malformed":
                     yield b'data: {"private-fixture-diagnostic"\n\n'
+                    return
+                if mode == "conflict":
+                    response = dict(active, status="completed", metadata={"reason": "private-fixture-diagnostic"})
+                    yield ("event: response.failed\ndata: " + json.dumps(dict(type="response.completed",
+                            response=response)) + "\n\n").encode()
                     return
                 if mode == "untyped":
                     yield b'data: {"error":{"message":"private-fixture-diagnostic"}}\n\n'

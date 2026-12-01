@@ -37,8 +37,9 @@ def safe_error(raw, previous=None):
     if not isinstance(raw, dict):
         return error
     for field, allowed in (("code", CODES), ("type", TYPES)):
-        if isinstance(raw.get(field), str) and raw[field] in allowed:
-            error[field] = raw[field]
+        value = raw.get(field)
+        if isinstance(value, str) and value in allowed and (value != "server_error" or field not in error):
+            error[field] = value
     headers = raw.get("headers")
     delay = retry_seconds(headers.get("retry-after")) if isinstance(headers, dict) else None
     if delay is not None:
@@ -105,6 +106,9 @@ class OwnerStream(httpx.AsyncByteStream):
                 if not isinstance(frame, dict):
                     raise ValueError
                 kind = frame.get("type")
+                if event.event not in (None, "", "message", kind):
+                    if kind is not None or event.event != "error":
+                        raise ValueError
                 if kind == "error" or event.event == "error":
                     error = safe_error(frame.get("error", frame), error)
                     deadline = deadline or asyncio.get_running_loop().time() + 1
@@ -141,7 +145,7 @@ class OwnerStream(httpx.AsyncByteStream):
                     return
         except StopAsyncIteration:
             pass
-        except (ValueError, UnicodeError, RecursionError):
+        except (ValueError, httpx.DecodingError, RecursionError):
             error = error or dict(ERROR, code="upstream_decode_error")
         except Exception:
             error = error or dict(ERROR, code="upstream_read_error")
