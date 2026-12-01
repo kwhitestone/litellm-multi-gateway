@@ -153,6 +153,13 @@ def main():
                     return httpx.Response(404)
                 return httpx.Response(200, json={"authorization_code": "fixture-auth-code",
                                                  "code_challenge": "c", "code_verifier": "v"})
+            if url.startswith(native.CHATGPT_API_BASE + "/models"):
+                assert request.method == "GET" and request.url.params.get("client_version")
+                assert request.headers["authorization"] == "Bearer " + access
+                assert request.headers["chatgpt-account-id"] == "acct-fixture"
+                return httpx.Response(200, json={"models": [
+                    {"slug": "gpt-fixture-a", "visibility": "list", "supported_in_api": True, "base_instructions": "x"},
+                    {"slug": "gpt-fixture-b", "visibility": "hide", "supported_in_api": False}]})
             assert url == native.CHATGPT_OAUTH_TOKEN_URL
             exchanges.append(request.content)
             if b"refresh_token" in request.content and b"grant_type" in request.content:
@@ -229,6 +236,7 @@ def main():
             assert admin.post("/manage/api/subscription/disable").status_code == 200
             st = status()
             assert st["login_flow"] == "idle" and "user_code" not in st and st["state"] == "disabled", st
+            assert admin.get("/manage/api/subscription/models").status_code == 409  # not logged in
 
             # A login cancelled after authorization but before the write must not become ready.
             assert admin.post("/manage/api/subscription/login").json()["user_code"] == "UCODE-5"
@@ -274,6 +282,15 @@ def main():
 
             # Valid credential: served without exchange.
             assert store_a.get_access_token() == access and store_b.get_account_id() == "acct-fixture"
+            # Real model list of the logged-in account: admin only, slugs + flags, no secrets.
+            r = admin.get("/manage/api/subscription/models")
+            assert r.status_code == 200 and r.headers["cache-control"] == "no-store", r.text
+            assert r.json() == {"models": [
+                {"slug": "gpt-fixture-a", "visibility": "list", "supported_in_api": True},
+                {"slug": "gpt-fixture-b", "visibility": "hide", "supported_in_api": False}]}, r.json()
+            assert not any(s in r.text for s in SECRETS) and access not in r.text
+            assert anon.get("/manage/api/subscription/models").status_code == 302
+            assert admin.get("/manage/api/subscription/models", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
             n = len(exchanges)
 
             # Expire it; 12 concurrent callers over two "pods" -> exactly one refresh.

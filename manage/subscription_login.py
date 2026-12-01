@@ -20,7 +20,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from litellm.llms.chatgpt import authenticator as native_auth
 from litellm.llms.chatgpt.authenticator import DEVICE_CODE_TIMEOUT_SECONDS, Authenticator
-from litellm.llms.chatgpt.common_utils import CHATGPT_DEVICE_TOKEN_URL, CHATGPT_DEVICE_VERIFY_URL
+from litellm.llms.chatgpt.common_utils import (CHATGPT_API_BASE, CHATGPT_DEVICE_TOKEN_URL, CHATGPT_DEVICE_VERIFY_URL,
+                                               get_chatgpt_default_headers)
 
 from . import auth, subscription_pgstore as pgstore, subscription_proxy
 
@@ -168,6 +169,31 @@ def cancel_login():
 @router.get("/api/subscription/status")
 def login_status():
     return JSONResponse({**pgstore.status(), **_view()}, headers=NO_STORE)
+
+
+# shortcut: fixed Codex client version (catalog is filtered by it); bump with the Codex CLI in use.
+CODEX_CLIENT_VERSION = "0.167.2"
+
+
+@router.get("/api/subscription/models")
+def models():
+    """The logged-in account's real model catalog (slug + flags only); token stays in this process."""
+    try:
+        snap = pgstore.PgOwnerStore().snapshot()
+    except RuntimeError:
+        raise HTTPException(409, "subscription credential unavailable (not logged in, locked or DB error)") from None
+    headers = {**get_chatgpt_default_headers(snap.access_token, snap.account_id), "accept": "application/json"}
+    try:
+        resp = native_auth._get_httpx_client().get(  # module lookup: honours the subscription proxy
+            CHATGPT_API_BASE + "/models", params={"client_version": CODEX_CLIENT_VERSION}, headers=headers)
+        resp.raise_for_status()
+        items = resp.json()["models"]
+        out = [{k: m.get(k) for k in ("slug", "visibility", "supported_in_api")} for m in items]
+    except Exception as exc:  # noqa: BLE001 - upstream bodies may echo account data
+        kind = _failure_kind(exc)[0]
+        log.warning("subscription model list failed kind=%s", kind)
+        raise HTTPException(502, "model list failed: " + kind) from None
+    return JSONResponse({"models": out}, headers=NO_STORE)
 
 
 @router.post("/api/subscription/disable")
