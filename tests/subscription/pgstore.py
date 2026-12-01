@@ -22,7 +22,7 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
 from manage import auth, subscription_login, subscription_pgstore as pg
 
-SECRETS = ["fixture-access-old", "fixture-refresh-old", "fixture-refresh-new", "UCODE-1234", "fixture-auth-code"]
+SECRETS = ["fixture-access-old", "fixture-refresh-old", "fixture-refresh-new", "UCODE-", "fixture-auth-code"]
 
 
 def jwt(exp, tag):
@@ -37,6 +37,23 @@ def row():
         r = cur.fetchone()
     conn.close()
     return r
+
+
+def sql(stmt):
+    conn = psycopg2.connect(os.environ["DATABASE_URL"])
+    with conn, conn.cursor() as cur:
+        cur.execute(stmt)
+        r = cur.fetchone() if cur.description else None
+    conn.close()
+    return r
+
+
+def wait(cond):
+    for _ in range(200):
+        if cond():
+            return True
+        time.sleep(0.05)
+    return False
 
 
 def denied(fn):
@@ -114,19 +131,26 @@ def main():
             assert r.status_code == 502, (kind, r.status_code)
             assert r.json()["detail"] == "device code request failed: " + kind, (kind, r.json())
             assert "kind=" + kind in log.getvalue(), (kind, log.getvalue())
-            assert subscription_login._flow["state"] == "idle"  # retry allowed
+            assert admin.get("/manage/api/subscription/status").json()["login_flow"] == "idle"  # retry allowed
             assert not any(s in r.text or s in log.getvalue() for s in SECRETS), kind
 
         polls = []
         exchanges = []
+        codes = []
+        authorized = threading.Event()
         access = jwt(time.time() + 3600, "old").replace("h.", "fixture-access-old.", 1)
+        subscription_login.POLL_SECONDS = 0.05
+        pg.LOGIN_STALE_SECONDS = 1
 
         def upstream(request):
             url = str(request.url)
             if url == native.CHATGPT_DEVICE_CODE_URL:
-                return httpx.Response(200, json={"device_auth_id": "dev-1", "user_code": "UCODE-1234", "interval": 5})
+                codes.append(f"UCODE-{len(codes) + 1}")
+                return httpx.Response(200, json={"device_auth_id": "dev-1", "user_code": codes[-1], "interval": 5})
             if url == native.CHATGPT_DEVICE_TOKEN_URL:
-                polls.append(1)
+                polls.append(json.loads(request.content)["user_code"])
+                if not authorized.is_set() or json.loads(request.content)["user_code"] != codes[-1]:
+                    return httpx.Response(404)
                 return httpx.Response(200, json={"authorization_code": "fixture-auth-code",
                                                  "code_challenge": "c", "code_verifier": "v"})
             assert url == native.CHATGPT_OAUTH_TOKEN_URL
@@ -141,22 +165,107 @@ def main():
             return httpx.Response(200, json={"access_token": access, "id_token": access,
                                              "refresh_token": "fixture-refresh-old"})
 
+        def status(client=None):
+            r = (client or admin).get("/manage/api/subscription/status")
+            assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+            return r.json()
+
         with httpx.Client(transport=httpx.MockTransport(upstream)) as client, \
                 patch.object(native, "_get_httpx_client", return_value=client):
             r = admin.post("/manage/api/subscription/login")
             assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
-            assert r.json() == {"verify_url": "https://auth.openai.com/codex/device", "user_code": "UCODE-1234"}
-            assert admin.post("/manage/api/subscription/login").status_code in (409,)  # pending or active
-            for _ in range(100):
-                if subscription_login._flow["state"] != "pending":
-                    break
-                time.sleep(0.05)
-            assert subscription_login._flow["state"] == "done"
+            j = r.json()
+            assert j["verify_url"] == "https://auth.openai.com/codex/device" and j["user_code"] == "UCODE-1"
+            assert 890 < j["expires_in"] <= 900, j
+
+            # Visible any time: status (refresh / other browser / other pod = fresh client, PG only).
+            st = status()
+            assert st["login_flow"] == "pending" and st["user_code"] == "UCODE-1", st
+            assert st["verify_url"] == j["verify_url"] and 0 < st["expires_in"] <= 900
+            other_app = FastAPI()
+            other_app.include_router(subscription_login.router)
+            other = TestClient(other_app, follow_redirects=False, cookies=dict(admin.cookies))
+            assert status(other)["user_code"] == "UCODE-1"
+            assert anon.get("/manage/api/subscription/status").status_code == 302
+            assert admin.get("/manage/api/subscription/status", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+            assert "UCODE" not in (sql("SELECT login_encrypted FROM manage.subscription_owner")[0] or "")
+            assert wait(lambda: "UCODE-1" in polls)  # this pod polls the pending code
+
+            # Start again while pending: same code, no new upstream request, no 409.
+            r = admin.post("/manage/api/subscription/login")
+            assert r.status_code == 200 and r.json()["user_code"] == "UCODE-1" and len(codes) == 1
+
+            # Renew: new code at once; the old one is dropped and no longer polled.
+            r = admin.post("/manage/api/subscription/login?renew=true")
+            assert r.status_code == 200 and r.json()["user_code"] == "UCODE-2" and status()["user_code"] == "UCODE-2"
+            time.sleep(0.3)
+            n = polls.count("UCODE-1")
+            time.sleep(0.3)
+            assert polls.count("UCODE-1") == n and "UCODE-2" in polls
+
+            # Cancel: code gone everywhere, polling stops.
+            r = admin.post("/manage/api/subscription/login/cancel")
+            assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+            st = status(other)
+            assert st["login_flow"] == "idle" and "user_code" not in st, st
+            assert sql("SELECT login_encrypted FROM manage.subscription_owner")[0] is None
+            time.sleep(0.3)
+            n = len(polls)
+            time.sleep(0.3)
+            assert len(polls) == n
+            assert admin.post("/manage/api/subscription/login/cancel",
+                              headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+            assert anon.post("/manage/api/subscription/login/cancel").status_code == 302
+
+            # Expiry: becomes failed and the code is cleared.
+            assert admin.post("/manage/api/subscription/login").json()["user_code"] == "UCODE-3"
+            sql("UPDATE manage.subscription_owner SET login_expires = NOW() - INTERVAL '1 second'")
+            st = status()
+            assert st["login_flow"] == "failed" and "user_code" not in st, st
+            assert sql("SELECT login_encrypted FROM manage.subscription_owner")[0] is None
+
+            # Disable also clears a pending login.
+            assert admin.post("/manage/api/subscription/login").json()["user_code"] == "UCODE-4"
+            assert admin.post("/manage/api/subscription/disable").status_code == 200
+            st = status()
+            assert st["login_flow"] == "idle" and "user_code" not in st and st["state"] == "disabled", st
+
+            # A login cancelled after authorization but before the write must not become ready.
+            assert admin.post("/manage/api/subscription/login").json()["user_code"] == "UCODE-5"
+            flow, poller = sql("SELECT login_flow, login_poller FROM manage.subscription_owner")
+            admin.post("/manage/api/subscription/login/cancel")
+            assert denied(lambda: pg.store_login({"access_token": "a", "id_token": "i", "refresh_token": "r", "account_id": "acct-fixture",
+                                            "expires_at": time.time() + 3600}, flow, poller))
+            assert row()[0] == "disabled"
+
+            # Network blip while polling keeps the code.
+            flaky = {"n": 0}
+            native_poll = subscription_login._poll_once
+
+            def blip(device):
+                flaky["n"] += 1
+                if flaky["n"] == 1:
+                    raise httpx.ConnectError("blip")
+                return native_poll(device)
+
+            with patch.object(subscription_login, "_poll_once", blip):
+                assert admin.post("/manage/api/subscription/login").json()["user_code"] == "UCODE-6"
+                assert wait(lambda: flaky["n"] >= 2) and status()["user_code"] == "UCODE-6"
+            admin.post("/manage/api/subscription/login/cancel")
+
+            # Pod that started the flow dies (blue/green): another pod's status read takes over polling.
+            assert admin.post("/manage/api/subscription/login").json()["user_code"] == "UCODE-7"
+            sql("UPDATE manage.subscription_owner SET login_poller = 'dead-pod', login_beat = NOW() - INTERVAL '1 hour'")
+            time.sleep(0.3)  # local poller notices it lost ownership
+            authorized.set()
+            assert status(other)["user_code"] == "UCODE-7"  # takeover claim
+            assert wait(lambda: status()["login_flow"] == "done")
             st = admin.get("/manage/api/subscription/status")
             assert st.json()["state"] == "ready" and st.json()["logged_in"]
             assert not any(s in st.text for s in SECRETS)
-            state, enc, gen = row()
-            assert state == "ready" and gen == 1 and not any(s in enc for s in SECRETS)
+            state, enc, gen1 = row()
+            assert state == "ready" and gen1 == 2 and not any(s in enc for s in SECRETS)  # disable(1) + login(2)
+            assert "user_code" not in st.json() and st.json()["login_flow"] == "done"
             assert admin.post("/manage/api/subscription/login").status_code == 409  # cannot overwrite
             assert denied(lambda: pg.store_login({}))
             other = {"access_token": "a", "id_token": "i", "refresh_token": "r", "account_id": "acct-other",
@@ -191,7 +300,7 @@ def main():
             assert {t for t in tokens if t} <= {tokens[-1]} or len({t for t in tokens if t}) == 1
             assert any(tokens) and access not in tokens
             state, enc, gen = row()
-            assert gen == 2  # successful refresh advances generation
+            assert gen == gen1 + 1  # successful refresh advances generation
             assert state == "ready" and json.loads(pg.secrets_store.decrypt(enc))["refresh_token"] == "fixture-refresh-new"
 
             # Forced interleaving under a split lock: another pod marks 'refreshing' right after

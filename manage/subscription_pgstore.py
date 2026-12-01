@@ -24,6 +24,10 @@ DDL = f"""CREATE TABLE IF NOT EXISTS {TABLE} (
     record_encrypted TEXT,
     generation BIGINT NOT NULL DEFAULT 0,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"""
+# Pending device login, shared by all pods (blue/green); the device code is stored encrypted.
+LOGIN_COLS = ("login_state TEXT", "login_encrypted TEXT", "login_flow TEXT", "login_expires TIMESTAMPTZ",
+              "login_poller TEXT", "login_beat TIMESTAMPTZ")
+LOGIN_CLEAR = "login_encrypted = NULL, login_flow = NULL, login_poller = NULL"
 
 
 def _connect():
@@ -47,7 +51,21 @@ def ensure_table():
         with conn, conn.cursor() as cur:
             cur.execute('CREATE SCHEMA IF NOT EXISTS "manage"')
             cur.execute(DDL)
+            for col in LOGIN_COLS:
+                cur.execute(f"ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS {col}")
         _ready = True
+    finally:
+        conn.close()
+
+
+def execute(sql, args=()):
+    """One autocommitted statement; returns (rowcount, first row or None)."""
+    ensure_table()
+    conn = _connect()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(sql, args)
+            return cur.rowcount, (cur.fetchone() if cur.description else None)
     finally:
         conn.close()
 
@@ -83,8 +101,10 @@ def status():
     return out
 
 
-def store_login(record):
-    """Persist a freshly logged-in record. Refuses to replace a ready credential."""
+def store_login(record, flow=None, poller=None):
+    """Persist a freshly logged-in record. Refuses to replace a ready credential; with flow/poller it also
+    refuses if that login was cancelled, renewed, disabled or taken over meanwhile."""
+    guard = "" if flow is None else "AND t.login_state = 'pending' AND t.login_flow = %s AND t.login_poller = %s"
     validate(record)
     ensure_table()
     conn = _connect()
@@ -94,9 +114,9 @@ def store_login(record):
                 f"""INSERT INTO {TABLE} AS t (id, state, record_encrypted, generation)
                     VALUES (1, 'ready', %s, 1)
                     ON CONFLICT (id) DO UPDATE SET state = 'ready', record_encrypted = EXCLUDED.record_encrypted,
-                        generation = t.generation + 1, updated_at = NOW()
-                    WHERE t.state NOT IN ('ready', 'refreshing')""",
-                (secrets_store.encrypt(json.dumps(record)),),
+                        generation = t.generation + 1, updated_at = NOW(), login_state = 'done', {LOGIN_CLEAR}
+                    WHERE t.state NOT IN ('ready', 'refreshing') {guard}""",
+                (secrets_store.encrypt(json.dumps(record)),) + (() if flow is None else (flow, poller)),
             )
             if cur.rowcount != 1:
                 raise RuntimeError("subscription already logged in; disable first")
@@ -104,7 +124,64 @@ def store_login(record):
         conn.close()
 
 
+LOGIN_STALE_SECONDS = 60  # poller heartbeat older than this -> any pod may take over
+
+
+def login_view():
+    """Pending device login as seen by every pod; expires it in place. Internal fields start with '_'."""
+    ensure_table()
+    execute(f"UPDATE {TABLE} SET login_state = 'failed', {LOGIN_CLEAR} "
+            "WHERE id = 1 AND login_state = 'pending' AND login_expires <= NOW()")
+    _, row = execute(f"""SELECT login_state, login_encrypted, login_flow,
+                             EXTRACT(EPOCH FROM login_expires - NOW()),
+                             login_beat IS NULL OR login_beat < NOW() - make_interval(secs => %s)
+                         FROM {TABLE} WHERE id = 1""", (LOGIN_STALE_SECONDS,))
+    if row is None or row[0] is None:
+        return {"login_flow": "idle"}
+    if row[0] != "pending":
+        return {"login_flow": row[0]}
+    try:
+        device = json.loads(secrets_store.decrypt(row[1]))
+    except Exception:  # noqa: BLE001 - never surface decrypt details
+        return {"login_flow": "failed"}
+    return {"login_flow": "pending", "user_code": device["user_code"], "expires_in": max(int(row[3]), 0),
+            "_device": device, "_flow": row[2], "_stale": row[4]}
+
+
+def begin_login(device, flow, poller, ttl, replace):
+    """Publish a new pending login. Without replace it only wins if no live pending login exists."""
+    guard = "" if replace else "WHERE t.login_state IS DISTINCT FROM 'pending' OR t.login_expires <= NOW()"
+    rows, _ = execute(
+        f"""INSERT INTO {TABLE} AS t (id, state, generation, login_state, login_encrypted, login_flow,
+                                     login_expires, login_poller, login_beat)
+            VALUES (1, 'disabled', 0, 'pending', %(enc)s, %(flow)s, NOW() + make_interval(secs => %(ttl)s),
+                    %(poller)s, NOW())
+            ON CONFLICT (id) DO UPDATE SET login_state = 'pending', login_encrypted = EXCLUDED.login_encrypted,
+                login_flow = EXCLUDED.login_flow, login_expires = EXCLUDED.login_expires,
+                login_poller = EXCLUDED.login_poller, login_beat = NOW() {guard}""",
+        {"enc": secrets_store.encrypt(json.dumps(device)), "flow": flow, "poller": poller, "ttl": ttl},
+    )
+    return rows == 1
+
+
+def beat_login(flow, poller, takeover=False):
+    """Heartbeat (or take over a stale flow). False = this poller must stop."""
+    cond = (f"login_beat < NOW() - make_interval(secs => {float(LOGIN_STALE_SECONDS)})" if takeover
+            else "login_poller = %(poller)s")
+    rows, _ = execute(f"""UPDATE {TABLE} SET login_poller = %(poller)s, login_beat = NOW()
+                          WHERE id = 1 AND login_state = 'pending' AND login_flow = %(flow)s
+                              AND login_expires > NOW() AND {cond}""", {"flow": flow, "poller": poller})
+    return rows == 1
+
+
+def end_login(flow, state):
+    """Mark a login idle/failed and drop the code; flow=None ends whatever is pending (cancel)."""
+    execute(f"UPDATE {TABLE} SET login_state = %s, {LOGIN_CLEAR} WHERE id = 1 AND login_state = 'pending'"
+            + (" AND login_flow = %s" if flow else ""), (state, flow) if flow else (state,))
+
+
 def disable():
+    """Clears the credential and any pending device login."""
     ensure_table()
     conn = _connect()
     try:
@@ -112,7 +189,7 @@ def disable():
             cur.execute(
                 f"""INSERT INTO {TABLE} AS t (id, state, record_encrypted, generation) VALUES (1, 'disabled', NULL, 1)
                     ON CONFLICT (id) DO UPDATE SET state = 'disabled', record_encrypted = NULL,
-                        generation = t.generation + 1, updated_at = NOW()"""
+                        generation = t.generation + 1, updated_at = NOW(), login_state = 'idle', {LOGIN_CLEAR}"""
             )
     finally:
         conn.close()

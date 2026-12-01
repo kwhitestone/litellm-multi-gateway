@@ -2,7 +2,9 @@
 
 Only a master manage session can start, see status or disable. The password is
 entered only on the official OpenAI page; this service shows the official URL and
-the one-time user code in the start response alone (never in status or logs).
+the one-time user code to master sessions only (start + status; never in logs or audit). The pending code
+lives encrypted in the shared PG row, so it survives page reloads, browsers and pod switches; one flow id
+there means at most one active login across blue/green pods.
 Tokens never leave the process except encrypted into PG.
 """
 
@@ -10,12 +12,15 @@ import logging
 import socket
 import ssl
 import threading
+import time
+import uuid
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
-from litellm.llms.chatgpt.authenticator import Authenticator
-from litellm.llms.chatgpt.common_utils import CHATGPT_DEVICE_VERIFY_URL
+from litellm.llms.chatgpt import authenticator as native_auth
+from litellm.llms.chatgpt.authenticator import DEVICE_CODE_TIMEOUT_SECONDS, Authenticator
+from litellm.llms.chatgpt.common_utils import CHATGPT_DEVICE_TOKEN_URL, CHATGPT_DEVICE_VERIFY_URL
 
 from . import auth, subscription_pgstore as pgstore, subscription_proxy
 
@@ -29,8 +34,8 @@ def same_origin(request: Request):
 subscription_proxy.install()  # login + refresh egress; no-op without SUBSCRIPTION_HTTPS_PROXY
 router = APIRouter(prefix="/manage", dependencies=[Depends(auth.require_session), Depends(same_origin)])
 NO_STORE = {"Cache-Control": "no-store"}
-_lock = threading.Lock()
-_flow = {"state": "idle"}  # idle | pending | failed | done; never holds secrets for status
+_lock = threading.Lock()  # serializes start/renew within this pod; PG arbitrates across pods
+POLL_SECONDS = 5
 
 
 log = logging.getLogger(__name__)
@@ -71,65 +76,127 @@ class _DeviceLogin(Authenticator):
         pass
 
 
-def _complete(native, device):
+def _poll_once(device):
+    """One device-token poll (same request as the native loop). Code data, or None while unauthorized."""
     try:
-        record = native._build_auth_record(
-            native._exchange_code_for_tokens(native._poll_for_authorization_code(device))
-        )
-        pgstore.store_login(record)
-        state = "done"
-    except Exception:  # noqa: BLE001 - native errors may echo upstream payloads
-        state = "failed"
-    with _lock:
-        _flow["state"] = state
+        resp = native_auth._get_httpx_client().post(  # module lookup: honours the subscription proxy
+            CHATGPT_DEVICE_TOKEN_URL, json={"device_auth_id": device["device_auth_id"], "user_code": device["user_code"]})
+        resp.raise_for_status()  # litellm's HTTPHandler already raises; plain httpx clients do here
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (403, 404):  # not authorized yet
+            return None
+        raise
+    data = resp.json()
+    if all(k in data for k in ("authorization_code", "code_challenge", "code_verifier")):
+        return data
+    return None
+
+
+def _run(device, flow, poller):
+    """Polls until authorized, cancelled, replaced, expired or taken over (heartbeat guard in PG)."""
+    try:
+        while pgstore.beat_login(flow, poller):
+            try:
+                code = _poll_once(device)
+            except httpx.TransportError:  # a network blip must not kill a code the admin may be typing
+                code = None
+            if code is not None:
+                native = _DeviceLogin()
+                pgstore.store_login(native._build_auth_record(native._exchange_code_for_tokens(code)), flow, poller)
+                return
+            time.sleep(POLL_SECONDS)
+        pgstore.login_view()  # expired while we polled: mark failed and drop the code
+    except Exception as exc:  # noqa: BLE001 - native errors may echo upstream payloads
+        log.warning("subscription device login failed kind=%s", _failure_kind(exc)[0])
+        try:
+            pgstore.end_login(flow, "failed")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _spawn(device, flow, poller):
+    threading.Thread(target=_run, args=(device, flow, poller), daemon=True).start()
+
+
+def _view():
+    """Pending login for the page; resumes polling here if the polling pod went away."""
+    view = pgstore.login_view()
+    if view.get("_stale"):
+        poller = uuid.uuid4().hex
+        if pgstore.beat_login(view["_flow"], poller, takeover=True):
+            _spawn(view["_device"], view["_flow"], poller)
+    out = {k: v for k, v in view.items() if not k.startswith("_")}
+    if out["login_flow"] == "pending":
+        out["verify_url"] = CHATGPT_DEVICE_VERIFY_URL
+    return out
+
+
+def _code(view):
+    if view["login_flow"] != "pending":
+        raise HTTPException(409, "login state changed; reload")
+    return JSONResponse({k: view[k] for k in ("verify_url", "user_code", "expires_in")}, headers=NO_STORE)
 
 
 @router.post("/api/subscription/login")
-def start_login():
+def start_login(renew: bool = False):
+    """Shows the pending code if there is one; renew=true replaces it with a fresh one at once."""
     with _lock:
-        if _flow["state"] == "pending":
-            raise HTTPException(409, "login already pending")
         if pgstore.status()["state"] in ("ready", "refreshing"):
             raise HTTPException(409, "subscription active; disable first")
-        native = _DeviceLogin()
+        view = _view()
+        if view["login_flow"] == "pending" and not renew:
+            return _code(view)
         try:
-            device = native._request_device_code()
+            device = _DeviceLogin()._request_device_code()
         except Exception as exc:  # noqa: BLE001 - native messages may echo upstream payloads
             kind, chain = _failure_kind(exc)
             log.warning("subscription device code request failed kind=%s chain=%s",
                         kind, "<-".join(type(e).__name__ for e in chain))
             raise HTTPException(502, "device code request failed: " + kind) from None
-        _flow["state"] = "pending"
-    threading.Thread(target=_complete, args=(native, device), daemon=True).start()
-    return JSONResponse({"verify_url": CHATGPT_DEVICE_VERIFY_URL, "user_code": device["user_code"]},
-                        headers=NO_STORE)
+        flow, poller = uuid.uuid4().hex, uuid.uuid4().hex
+        if pgstore.begin_login(device, flow, poller, DEVICE_CODE_TIMEOUT_SECONDS, replace=renew):
+            _spawn(device, flow, poller)
+        return _code(_view())  # lost a cross-pod race: show the winner's code
+
+
+@router.post("/api/subscription/login/cancel")
+def cancel_login():
+    pgstore.end_login(None, "idle")
+    return JSONResponse(_view(), headers=NO_STORE)
 
 
 @router.get("/api/subscription/status")
 def login_status():
-    with _lock:
-        flow = _flow["state"]
-    return JSONResponse({**pgstore.status(), "login_flow": flow}, headers=NO_STORE)
+    return JSONResponse({**pgstore.status(), **_view()}, headers=NO_STORE)
 
 
 @router.post("/api/subscription/disable")
 def disable():
-    pgstore.disable()
-    return JSONResponse(pgstore.status(), headers=NO_STORE)
+    pgstore.disable()  # also drops any pending login
+    return JSONResponse({**pgstore.status(), **_view()}, headers=NO_STORE)
 
 
 PAGE = """<!doctype html><meta charset=utf-8><title>订阅登录</title>
 <h3>订阅 owner 登录（仅管理员）</h3><pre id=s>…</pre>
-<button onclick=go()>开始设备码登录</button> <button onclick=off()>停用</button>
-<p id=c></p>
+<button onclick=go()>开始登录 / 查看设备码</button> <button onclick=go(1)>重新获取设备码</button>
+<button onclick=cancel()>取消等待</button> <button onclick=off()>停用</button>
+<p id=c></p><p id=e></p>
 <script>
-async function st(){let r=await fetch('/manage/api/subscription/status');s.textContent=JSON.stringify(await r.json(),null,1)}
-async function go(){let r=await fetch('/manage/api/subscription/login',{method:'POST'});let j=await r.json();
- if(!r.ok){c.textContent=j.detail;return}
+let left=0;
+function show(j){
+ if(j.login_flow!=='pending'||!j.user_code){c.replaceChildren();left=0;return}
+ left=j.expires_in;
  let a=document.createElement('a');a.href=j.verify_url;a.target='_blank';a.rel='noopener';a.textContent=j.verify_url;
- c.replaceChildren('1) 打开官方页面 ',a,' 2) 输入一次性代码（勿外传）: ',Object.assign(document.createElement('b'),{textContent:j.user_code}))}
-async function off(){if(confirm('停用并清除订阅凭据？'))await fetch('/manage/api/subscription/disable',{method:'POST'});st()}
-st();setInterval(st,5000)
+ c.replaceChildren('1) 打开官方页面 ',a,' 2) 输入一次性代码（勿外传）: ',Object.assign(document.createElement('b'),{textContent:j.user_code}),
+  ' 剩余 ',Object.assign(document.createElement('span'),{id:'t'}));tick()}
+function tick(){let t=document.getElementById('t');if(t)t.textContent=Math.floor(left/60)+'分'+String(left%60).padStart(2,'0')+'秒'}
+async function st(){let r=await fetch('/manage/api/subscription/status');let j=await r.json();
+ let {user_code,verify_url,...pub}=j;s.textContent=JSON.stringify(pub,null,1);show(j)}
+async function post(u){let r=await fetch(u,{method:'POST'});let j=await r.json();e.textContent=r.ok?'':j.detail;return r.ok}
+async function go(renew){if(await post('/manage/api/subscription/login'+(renew?'?renew=true':'')))await st()}
+async function cancel(){await post('/manage/api/subscription/login/cancel');st()}
+async function off(){if(confirm('停用并清除订阅凭据？'))await post('/manage/api/subscription/disable');st()}
+st();setInterval(st,5000);setInterval(()=>{if(left>0){left--;tick();if(!left)st()}},1000)
 </script>"""
 
 

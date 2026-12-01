@@ -58,6 +58,7 @@ from manage.subscription_store import AccessSnapshot  # noqa: E402
 from manage.subscription_transport import OwnerHTTP  # noqa: E402
 
 pg.status = lambda: {"state": "absent", "logged_in": False}  # login gate only; no PG needed here
+pg.login_view = lambda: {"login_flow": "idle"}
 app = FastAPI()
 app.include_router(subscription_login.router)
 admin = TestClient(app, base_url="https://fixture")
@@ -68,7 +69,6 @@ admin.cookies.set(auth.COOKIE_NAME, auth.sign_session(int(time.time()) + 600))
 def login():
     r = admin.post("/manage/api/subscription/login")
     assert r.status_code == 502, r.status_code
-    subscription_login._flow["state"] = "idle"
     return r.json()["detail"]
 
 
