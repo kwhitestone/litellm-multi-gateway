@@ -410,13 +410,15 @@ PaaS 默认提供 HTTPS（TLS 终止），无需自配证书。容器启动时�
 
 管理员使用 master 会话进入 `/manage/subscription`，在“订阅放行名单”面板操作：
 
-1. 先在密钥管理创建虚拟 Key，并显式指定 `codex_subscription-gpt-*` 模型；不限模型、管理员、被封禁和过期的 Key 不可放行。
+1. 先在密钥管理创建虚拟 Key，并显式指定 `codex_subscription-gpt-*` 模型；可同时列出普通模型。空名单、通配符、`all-proxy-models`、`all-team-models`、内部 provider/deployment 名称、管理员、被封禁和过期的 Key 不可放行。
 2. 在“现有可放行 Key”中选择并点击“放行所选 Key”；撤销时点击该 Key 旁的“撤销放行”。界面和审计不显示 Key 明文。
 3. 点击“读取账号可用模型”，从真实账号目录选取模型并放行；撤销模型也在该面板完成。实际可用模型始终是名单与 Key 自身授权模型的交集。
 
 保存后，所有使用同一 PostgreSQL 的新版 Pod 在后续请求鉴权时检查名单版本，立即采用变更，无需重启或发布。已开始的请求不被中断。内容缓存为 5 秒，但每次使用都核对数据库版本；数据库不可读时拒绝订阅请求，普通后端流量不依赖这份名单。空 Key 名单或空模型名单均无法发起订阅调用。
 
 `manage.subscription_allowlist` 是唯一真相源，`manage.subscription_allowlist_audit` 记录 master 会话、时间、来源 IP、动作和引用前 12 位或模型名称。`SUBSCRIPTION_APPROVED_REFS` / `SUBSCRIPTION_VERIFIED_MODELS` 仅在首次创建名单时导入，后续重启不会覆盖管理员的变更。
+
+混合 Key 的普通模型和 aliases 仍走 LiteLLM 原生权限与路由；订阅请求必须使用完整 `codex_subscription-` 模型名，且同时满足不可变 Key 引用登记、实时 Key 模型权限和订阅模型白名单。模型发现返回原生普通模型与获准订阅模型的并集；订阅数据库不可读时，此发现接口也拒绝访问。修改现有 Key 时保留原密钥、预算、历史和 metadata；不要用空 models 表示混合访问。
 
 首次升级时，须完成新旧镜像的蓝绿切换后再编辑名单；旧版 Pod 和回滚到旧镜像的 Pod 仍按环境变量鉴权，不能读取热更新名单。回滚前应核对环境变量是否符合期望的放行范围。只要配置 PostgreSQL，名单始终由 PG 管理，与 `SUBSCRIPTION_OWNER_DIR` 凭据存储方式无关；不配置数据库的文件模式使用静态名单。
 

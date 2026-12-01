@@ -61,6 +61,11 @@ def main():
         ("wide", [], False, None, "fixture"),
         ("wildcard", [lists.PREFIX + "*"], False, None, "fixture"),
         ("mixed", [public, "legacy"], False, None, "fixture"),
+        ("all-proxy", [public, "all-proxy-models"], False, None, "fixture"),
+        ("all-team", [public, "all-team-models"], False, None, "fixture"),
+        ("normal-wildcard", [public, "legacy-*"], False, None, "fixture"),
+        ("internal-provider", [public, "chatgpt/gpt-fixture-a"], False, None, "fixture"),
+        ("internal-deployment", [public, "subscription-owner-4002-fixture"], False, None, "fixture"),
         ("blocked", [public], True, None, "fixture"),
         ("expired", [public], False, "2000-01-01", "fixture"),
         ("admin", [public], False, None, "fixture-admin"),
@@ -72,7 +77,7 @@ def main():
         sql('INSERT INTO public."LiteLLM_VerificationToken" VALUES (%s,%s,%s,%s,%s,%s)',
             (stored, label, user, models, blocked, expiry))
     for candidate in blue.candidates():
-        if candidate["label"] == "valid":
+        if candidate["label"] in ("valid", "mixed"):
             blue.add_key(candidate["ref"], "master")
         else:
             rejected(lambda: blue.add_key(candidate["ref"], "master"))
@@ -112,11 +117,20 @@ def main():
         return current
 
     async def native_route(data, router, user_model, route_type, identity):
+        if data["model"] == "legacy":
+            assert owner.permit.get() is None
+            assert router is None
+            assert identity.aliases == {"friendly": "legacy"}
         return {"allowed": True}
+
+    async def native_models(**kwargs):
+        identity = kwargs["user_api_key_dict"]
+        return list(identity.models) + list((identity.aliases or {}).keys())
 
     app = FastAPI()
     with patch.object(owner, "user_api_key_auth", authenticate), patch.object(owner, "OwnerRouter"), \
-            patch.object(owner.processing, "route_request", native_route):
+            patch.object(owner.processing, "route_request", native_route), \
+            patch.object(owner.proxy_utils, "get_available_models_for_user", native_models):
         owner.install(app, object(), policy=green)
 
         @app.post("/v1/responses")
@@ -162,8 +176,35 @@ def main():
         assert call() == 200
         with patch.object(green, "_connect", side_effect=RuntimeError("DB down")):
             assert call() == 403
+        current = current.model_copy(update={"models": [public, "legacy"], "aliases": {"friendly": "legacy"}})
+        sql('UPDATE public."LiteLLM_VerificationToken" SET models = %s WHERE token = %s',
+            ([public, "legacy"], token))
+        assert call() == 200, "registered explicit mixed key retains subscription access"
+        assert set(client.get("/v1/models").json()) == {public, "legacy", "friendly"}
+        assert client.post("/v1/responses", json={"model": "legacy", "input": "fixture"}).status_code == 200
+        for forbidden in ("chatgpt/" + slug, owner.DEPLOYMENT_PREFIX + "-" + slug,
+                          lists.PREFIX + "gpt-unlisted"):
+            assert client.post("/v1/responses", json={"model": forbidden, "input": "fixture"}).status_code == 403
+        previous = current
+        current = current.model_copy(update={"aliases": {"friendly": public}})
+        assert client.post("/v1/responses", json={"model": "friendly", "input": "fixture"}).status_code == 403
+        assert "friendly" not in client.get("/v1/models").json()
+        current = previous
+        blue.remove_key(reference, "master")
+        assert call() == 403
+        assert client.get("/v1/models").json() == ["legacy", "friendly"]
+        assert client.post("/v1/responses", json={"model": "legacy", "input": "fixture"}).status_code == 200
+        blue.add_key(reference, "master")
+        sql('UPDATE public."LiteLLM_VerificationToken" SET models = %s WHERE token = %s', (["legacy"], token))
+        assert call() == 403, "current PG membership must intersect cached mixed identity"
+        sql('UPDATE public."LiteLLM_VerificationToken" SET models = %s WHERE token = %s',
+            ([public, "legacy"], token))
+        with patch.object(green, "_connect", side_effect=RuntimeError("DB down")):
+            assert call() == 403
+            assert client.post("/v1/responses", json={"model": "legacy", "input": "fixture"}).status_code == 200
+        print("CHECK hotlist_mixed_native_routes_discovery_aliases_revocation")
         for changes in ({"api_key": LITELLM_PROXY_MASTER_KEY_ALIAS}, {"models": []},
-                        {"models": [public, "legacy"]}, {"blocked": True},
+                        {"models": [public, "all-proxy-models"]}, {"blocked": True},
                         {"user_role": "proxy_admin"}, {"token": "0" * 64}, {"via_virtual_key": False}):
             previous = current
             current = current.model_copy(update=changes)

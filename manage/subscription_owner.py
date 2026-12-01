@@ -30,7 +30,7 @@ from litellm.proxy.common_utils.http_parsing_utils import _read_request_body
 
 from .subscription_transport import OwnerHTTP
 from .subscription_store import AccessSnapshot
-from .subscription_allowlist import StaticAllowlist, parse_seed, SLUG
+from .subscription_allowlist import StaticAllowlist, explicit_subscription_models, parse_seed
 
 PUBLIC_PREFIX = "codex_subscription-"
 DEPLOYMENT_PREFIX = "subscription-owner-4002"
@@ -407,9 +407,7 @@ def install(app, store, approved=None, verified_models=None, *, policy=None):
         role = str(identity.user_role or "").lower()
         return (identity.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS
                 and identity.via_virtual_key and not identity.blocked and "admin" not in role
-                and bool(identity.models)
-                and all(isinstance(name, str) and name.startswith(PUBLIC_PREFIX)
-                        and SLUG.fullmatch(name[len(PUBLIC_PREFIX):]) for name in identity.models))
+                and explicit_subscription_models(identity.models))
 
     async def current_key_models(identity):
         if not eligible(identity):
@@ -468,15 +466,17 @@ def install(app, store, approved=None, verified_models=None, *, policy=None):
         target = aliases.get(model, model) if isinstance(model, str) else None
         private = protected(model) or protected(target)
         restricted = eligible(identity)
-        snapshot = await current_policy() if private or restricted else None
+        subscription_only = restricted and all(name.startswith(PUBLIC_PREFIX) for name in identity.models)
+        discovery = request.method == "GET" and path in ("/v1/models", "/models")
+        snapshot = await current_policy() if private or subscription_only or (restricted and discovery) else None
         label = snapshot.subjects.get(ref) if snapshot and eligible(identity) else None
         key_models = await current_key_models(identity) if label else ()
         if label and not key_models:
             deny()
         routes = model_routes(list(snapshot.models)) if snapshot and snapshot.models else {}
-        if label and request.method == "GET" and path in ("/v1/models", "/models"):
-            # This key is entitled only to the subscription, including in discovery.
-            identity = identity.model_copy(update={"aliases": {}})
+        if label and discovery:
+            if subscription_only:
+                identity = identity.model_copy(update={"aliases": {}})
         elif private or label:
             if not (
                 label
@@ -586,14 +586,18 @@ def install(app, store, approved=None, verified_models=None, *, policy=None):
 
     async def visible_models(**kwargs):
         identity = kwargs["user_api_key_dict"]
+        subscriptions = []
         if eligible(identity):
             snapshot = await current_policy()
             if hashlib.sha256((identity.token or "").encode()).hexdigest() in snapshot.subjects:
                 key_models = await current_key_models(identity)
-                return [PUBLIC_PREFIX + slug for slug in snapshot.models if PUBLIC_PREFIX + slug in key_models]
+                subscriptions = [PUBLIC_PREFIX + slug for slug in snapshot.models if PUBLIC_PREFIX + slug in key_models]
+                if all(name.startswith(PUBLIC_PREFIX) for name in identity.models):
+                    return subscriptions
         models = await native_models(**kwargs)
         aliases = identity.aliases or {}
-        return [name for name in models if not protected(name) and not protected(aliases.get(name))]
+        ordinary = [name for name in models if not protected(name) and not protected(aliases.get(name))]
+        return list(dict.fromkeys(ordinary + subscriptions))
 
     def visible_info(*args, **kwargs):
         info = native_info(*args, **kwargs)

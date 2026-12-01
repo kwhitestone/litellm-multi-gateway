@@ -82,6 +82,20 @@ def check_models(models, allow_empty=True):
         raise ValueError("expected a list of distinct GPT model names")
 
 
+def explicit_subscription_models(models):
+    if not isinstance(models, (list, tuple)) or not models:
+        return False
+    for model in models:
+        if (not isinstance(model, str) or not model.strip()
+                or any(character in model for character in '*?[]')
+                or model in ('all-proxy-models', 'all-team-models')
+                or model.startswith(('chatgpt/', 'subscription-owner-4002'))):
+            return False
+        if model.startswith(PREFIX) and not SLUG.fullmatch(model[len(PREFIX):]):
+            return False
+    return any(model.startswith(PREFIX) for model in models)
+
+
 def key_reason(row):
     token, alias, user, models, blocked, expires, expired, role = row
     master_token = hashlib.sha256(auth.MASTER_KEY.encode()).hexdigest() if auth.MASTER_KEY else None
@@ -95,9 +109,8 @@ def key_reason(row):
         return "admin key"
     if not models:
         return "key is not limited to explicit models"
-    if any(not isinstance(model, str) or not model.startswith(PREFIX)
-           or not SLUG.fullmatch(model[len(PREFIX):]) for model in models):
-        return "key allows models outside the subscription"
+    if not explicit_subscription_models(models):
+        return "key must explicitly list subscription and optional ordinary models"
     return ""
 
 
