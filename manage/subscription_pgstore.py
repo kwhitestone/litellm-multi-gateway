@@ -27,18 +27,27 @@ DDL = f"""CREATE TABLE IF NOT EXISTS {TABLE} (
 
 
 def _connect():
-    conn = secrets_store._connect()
-    if conn is None:
+    url = secrets_store._db_url()
+    if not url:
         raise RuntimeError("DATABASE_URL is not configured")
-    return conn
+    import psycopg2
+    # Bounded: a down DB must not pin worker threads for minutes.
+    return psycopg2.connect(url, connect_timeout=10, options="-c statement_timeout=15000 -c lock_timeout=10000")
+
+
+_ready = False
 
 
 def ensure_table():
+    global _ready
+    if _ready:
+        return
     conn = _connect()
     try:
         with conn, conn.cursor() as cur:
             cur.execute('CREATE SCHEMA IF NOT EXISTS "manage"')
             cur.execute(DDL)
+        _ready = True
     finally:
         conn.close()
 
@@ -114,6 +123,7 @@ class PgOwnerStore(Authenticator):
         # Deliberately skip Authenticator.__init__: it creates a HOME token directory.
         ensure_table()
         self.lock = threading.Lock()
+        self.lock_key = LOCK_KEY
         self._pending = None
 
     def snapshot(self):
@@ -123,12 +133,11 @@ class PgOwnerStore(Authenticator):
             try:
                 with conn.cursor() as cur:
                     # Session advisory lock = one refresher across all pods; released if the process dies.
-                    cur.execute("SET lock_timeout = '30s'")
-                    cur.execute("SELECT pg_advisory_lock(%s)", (LOCK_KEY,))
+                    cur.execute("SELECT pg_advisory_lock(%s)", (self.lock_key,))
                     try:
                         return self._locked_snapshot(cur)
                     finally:
-                        cur.execute("SELECT pg_advisory_unlock(%s)", (LOCK_KEY,))
+                        cur.execute("SELECT pg_advisory_unlock(%s)", (self.lock_key,))
             except Exception:  # noqa: BLE001 - provider/DB errors may contain credential material
                 raise RuntimeError("subscription credential unavailable") from None
             finally:
@@ -144,7 +153,8 @@ class PgOwnerStore(Authenticator):
         if time.time() < data["expires_at"] - TOKEN_EXPIRY_SKEW_SECONDS:
             return AccessSnapshot(data["access_token"], data["account_id"])
         # Committed before the exchange: a crash or ambiguous result leaves it locked out.
-        cur.execute(f"UPDATE {TABLE} SET state = 'refreshing', updated_at = NOW() WHERE id = 1 AND generation = %s",
+        cur.execute(f"UPDATE {TABLE} SET state = 'refreshing', updated_at = NOW() "
+                    "WHERE id = 1 AND state = 'ready' AND generation = %s",
                     (row[2],))
         if cur.rowcount != 1:
             raise RuntimeError()
@@ -157,8 +167,8 @@ class PgOwnerStore(Authenticator):
         finally:
             self._pending = None
         cur.execute(
-            f"""UPDATE {TABLE} SET state = 'ready', record_encrypted = %s, updated_at = NOW()
-                WHERE id = 1 AND state = 'refreshing' AND generation = %s""",
+            f"""UPDATE {TABLE} SET state = 'ready', record_encrypted = %s, generation = generation + 1,
+                    updated_at = NOW() WHERE id = 1 AND state = 'refreshing' AND generation = %s""",
             (secrets_store.encrypt(json.dumps(new)), row[2]),
         )
         if cur.rowcount != 1:

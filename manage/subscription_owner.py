@@ -1,6 +1,7 @@
 """Opt-in, single-process 4002 candidate, pinned to the gateway's LiteLLM 1.98.0."""
 
 import asyncio
+import concurrent.futures
 import hashlib
 import inspect
 import logging
@@ -301,6 +302,9 @@ async def terminal_events(source):
     raise RuntimeError("subscription upstream missing terminal response")
 
 
+SNAPSHOT_POOL = concurrent.futures.ThreadPoolExecutor(4, thread_name_prefix="subscription-credential")
+
+
 class OwnerRouter(litellm.Router):
     def __init__(self, store, routes):
         self.routes = routes
@@ -337,7 +341,8 @@ class OwnerRouter(litellm.Router):
             # credentials, callbacks, cache controls or destination headers cross here.
             options = request_options(selected)
             try:
-                snapshot = await asyncio.to_thread(self.store.snapshot)
+                # Dedicated pool: slow DB/OAuth refresh never starves the shared default executor.
+                snapshot = await asyncio.get_running_loop().run_in_executor(SNAPSHOT_POOL, self.store.snapshot)
             except Exception:
                 raise HTTPException(502, "subscription credential unavailable") from None
             if not grant.active:

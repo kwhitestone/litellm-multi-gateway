@@ -8,14 +8,21 @@ Tokens never leave the process except encrypted into PG.
 
 import threading
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from litellm.llms.chatgpt.authenticator import Authenticator
 from litellm.llms.chatgpt.common_utils import CHATGPT_DEVICE_VERIFY_URL
 
 from . import auth, subscription_pgstore as pgstore
 
-router = APIRouter(prefix="/manage", dependencies=[Depends(auth.require_session)])
+def same_origin(request: Request):
+    # SameSite=lax still admits sibling subdomains; browsers always send Sec-Fetch-Site.
+    site = request.headers.get("sec-fetch-site")
+    if site is not None and site not in ("same-origin", "none"):
+        raise HTTPException(403, "cross-site request refused")
+
+
+router = APIRouter(prefix="/manage", dependencies=[Depends(auth.require_session), Depends(same_origin)])
 NO_STORE = {"Cache-Control": "no-store"}
 _lock = threading.Lock()
 _flow = {"state": "idle"}  # idle | pending | failed | done; never holds secrets for status

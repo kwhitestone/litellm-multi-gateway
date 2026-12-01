@@ -71,6 +71,10 @@ def main():
         admin = TestClient(app, follow_redirects=False,
                            cookies={auth.COOKIE_NAME: auth.sign_session(int(time.time()) + 600)})
 
+        for site in ("same-site", "cross-site"):
+            assert admin.post("/manage/api/subscription/disable", headers={"Sec-Fetch-Site": site}).status_code == 403
+        assert pg.status()["state"] == "absent"  # refused before any write
+
         polls = []
         exchanges = []
         access = jwt(time.time() + 3600, "old").replace("h.", "fixture-access-old.", 1)
@@ -129,18 +133,48 @@ def main():
                 cur.execute("UPDATE manage.subscription_owner SET record_encrypted=%s WHERE id=1",
                             (pg.secrets_store.encrypt(json.dumps(rec)),))
             conn.close()
+            store_b.lock_key = pg.LOCK_KEY + 1  # pooler/split-lock: row state alone must still serialize
             barrier = threading.Barrier(12)
 
             def call(i):
                 barrier.wait()
-                return (store_a if i % 2 else store_b).get_access_token()
+                try:
+                    return (store_a if i % 2 else store_b).get_access_token()
+                except RuntimeError:
+                    return None  # split-lock loser fails closed instead of re-spending
 
             with concurrent.futures.ThreadPoolExecutor(12) as pool:
                 tokens = list(pool.map(call, range(12)))
             assert len(exchanges) == n + 1, len(exchanges) - n
-            assert len(set(tokens)) == 1 and tokens[0] != access
-            state, enc, _ = row()
+            assert {t for t in tokens if t} <= {tokens[-1]} or len({t for t in tokens if t}) == 1
+            assert any(tokens) and access not in tokens
+            state, enc, gen = row()
+            assert gen == 2  # successful refresh advances generation
             assert state == "ready" and json.loads(pg.secrets_store.decrypt(enc))["refresh_token"] == "fixture-refresh-new"
+
+            # Forced interleaving under a split lock: another pod marks 'refreshing' right after
+            # this one read 'ready' (same generation). The stale reader must not exchange.
+            rec = json.loads(pg.secrets_store.decrypt(enc))
+            rec["expires_at"] = 1
+            conn = psycopg2.connect(os.environ["DATABASE_URL"])
+            with conn, conn.cursor() as cur:
+                cur.execute("UPDATE manage.subscription_owner SET record_encrypted=%s WHERE id=1",
+                            (pg.secrets_store.encrypt(json.dumps(rec)),))
+            native_decrypt = pg.secrets_store.decrypt
+
+            def racing_decrypt(token):
+                with conn, conn.cursor() as cur:
+                    cur.execute("UPDATE manage.subscription_owner SET state='refreshing' WHERE id=1")
+                return native_decrypt(token)
+
+            n = len(exchanges)
+            with patch.object(pg.secrets_store, "decrypt", racing_decrypt):
+                assert denied(store_b.get_access_token)
+            assert len(exchanges) == n
+            with conn, conn.cursor() as cur:
+                cur.execute("UPDATE manage.subscription_owner SET state='ready' WHERE id=1")
+            conn.close()
+            enc = row()[1]
 
             # Ambiguous refresh failure: locked out, never re-spends the token.
             rec = json.loads(pg.secrets_store.decrypt(enc))
