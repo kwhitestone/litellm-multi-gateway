@@ -31,7 +31,7 @@ CALL = {
 
 class Body(httpx.AsyncByteStream):
     def __init__(self, request, lease):
-        assert lease is not None and lease.store is not None
+        assert lease is not None and lease.snapshot is not None
         self.lease = lease
         self.request = request
         self.reading = asyncio.Event()
@@ -39,7 +39,7 @@ class Body(httpx.AsyncByteStream):
         self.release = asyncio.Event()
 
     async def __aiter__(self):
-        assert self.lease.store is None
+        assert self.lease.snapshot is None
         items = self.request["input"]
         mode = (
             next((i.get("content") for i in items if i.get("role") == "user"), "")
@@ -53,7 +53,16 @@ class Body(httpx.AsyncByteStream):
         results = [i for i in history if i.get("type") == "function_call_output"]
         wants_call = self.request.get("tools") and not results
         text = "ok"
-        if results:
+        call = CALL
+        namespaces = [t for t in self.request.get("tools", []) if t["type"] == "namespace"]
+        cli = bool(namespaces)
+        if cli:
+            print("RECEIPT " + json.dumps({"tools": [(t.get("name"), [m["name"] for m in t.get("tools", [])]) for t in self.request["tools"]]}), flush=True)
+        if cli:
+            call = dict(CALL, name="get_goal")
+        if cli and results:
+            text = "goal-received"
+        elif results:
             assert CALL in history and results[-1]["call_id"] == CALL["call_id"]
             text = results[-1]["output"]
         msg = {
@@ -63,7 +72,7 @@ class Body(httpx.AsyncByteStream):
             "status": "completed",
             "content": [{"type": "output_text", "text": text, "annotations": []}],
         }
-        item = CALL if wants_call else msg
+        item = call if wants_call else msg
         active = {
             "id": "resp_fixture",
             "object": "response",
@@ -90,11 +99,11 @@ class Body(httpx.AsyncByteStream):
             events += [
                 (
                     "response.function_call_arguments.delta",
-                    {"item_id": CALL["id"], "output_index": 0, "delta": "{}"},
+                    {"item_id": call["id"], "output_index": 0, "delta": call["arguments"]},
                 ),
                 (
                     "response.function_call_arguments.done",
-                    {"item_id": CALL["id"], "output_index": 0, "arguments": "{}", "name": CALL["name"]},
+                    {"item_id": call["id"], "output_index": 0, "arguments": call["arguments"], "name": call["name"]},
                 ),
             ]
         else:

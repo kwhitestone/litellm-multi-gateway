@@ -32,7 +32,7 @@ def verify_terminal(events, model):
     return result
 
 
-async def disconnect(app, key, model, bodies, mode):
+async def disconnect(app, key, model, bodies, mode, ready=None, cancel_now=None):
     from litellm.proxy import proxy_server as proxy
 
     data = json.dumps({"input": mode, "stream": True, "model": model}).encode()
@@ -79,10 +79,14 @@ async def disconnect(app, key, model, bodies, mode):
                 assert not first.is_set()
             else:
                 await first.wait()
-            assert not bodies[-1].release.is_set()
+            upstream = bodies[-1]
+            if ready is not None:
+                ready.set()
+                await cancel_now.wait()
+            assert not upstream.release.is_set()
             inbox.put_nowait({"type": "http.disconnect"})
             await task
-            assert bodies[-1].closed.is_set() and b"response.completed" not in b"".join(frames)
+            assert upstream.closed.is_set() and b"response.completed" not in b"".join(frames)
         finally:
             if not task.done():
                 task.cancel()

@@ -1,13 +1,15 @@
 """Opt-in, single-process 4002 candidate, pinned to the gateway's LiteLLM 1.98.0."""
 
+import asyncio
 import hashlib
 import inspect
 import logging
 import re
 import secrets
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.metadata import version
+from uuid import uuid4
 
 import anyio
 import httpx
@@ -25,7 +27,8 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.http_parsing_utils import _read_request_body
 
-from .subscription_store import OwnerStore
+from .subscription_transport import OwnerHTTP
+from .subscription_store import AccessSnapshot, OwnerStore
 
 PUBLIC_PREFIX = "codex_subscription-"
 DEPLOYMENT_PREFIX = "subscription-owner-4002"
@@ -42,6 +45,7 @@ class Grant:
     subject: str
     model: str
     route_type: str
+    request_id: str = field(default_factory=lambda: str(uuid4()))
     active: bool = True
     upstream: httpx.Response | None = None
 
@@ -49,7 +53,7 @@ class Grant:
 @dataclass
 class CredentialLease:
     # Context copies held by provider tasks observe revocation too.
-    store: OwnerStore | None
+    snapshot: AccessSnapshot | None
 
 
 def deny():
@@ -64,15 +68,15 @@ class ScopedAuth:
 
     def get_access_token(self):
         lease = credential.get()
-        if lease is None or lease.store is None:
+        if lease is None or lease.snapshot is None:
             deny()
-        return lease.store.get_access_token()
+        return lease.snapshot.access_token
 
     def get_account_id(self):
         lease = credential.get()
-        if lease is None or lease.store is None:
+        if lease is None or lease.snapshot is None:
             deny()
-        return lease.store.get_account_id()
+        return lease.snapshot.account_id
 
 
 def protected(model):
@@ -115,7 +119,7 @@ def input_item(item):
             and text_content(item.get("content"), ("input_text", "output_text"))
         )
     if kind == "function_call":
-        return set(item) <= {"type", "id", "call_id", "name", "arguments", "status"} and all(
+        return set(item) <= {"type", "id", "call_id", "namespace", "name", "arguments", "status"} and isinstance(item.get("namespace", ""), str) and all(
             isinstance(item.get(k), str) for k in ("name", "call_id", "arguments")
         )
     if kind == "function_call_output":
@@ -143,6 +147,20 @@ def function_tool(tool):
         and isinstance(tool.get("parameters", {}), dict)
         and isinstance(tool.get("description", ""), str)
         and isinstance(tool.get("strict", False), bool)
+    )
+
+
+def local_tool(tool):
+    if function_tool(tool):
+        return True
+    return (
+        isinstance(tool, dict)
+        and tool.get("type") == "namespace"
+        and set(tool) <= {"type", "name", "description", "tools"}
+        and isinstance(tool.get("name"), str) and bool(tool["name"])
+        and isinstance(tool.get("description", ""), str)
+        and isinstance(tool.get("tools"), list) and bool(tool["tools"])
+        and all(function_tool(member) for member in tool["tools"])
     )
 
 
@@ -182,13 +200,13 @@ def request_options(data):
         and set(reasoning) <= {"effort", "summary"}
         and all(isinstance(v, str) for v in reasoning.values())
         and isinstance(tools, list)
-        and all(function_tool(t) for t in tools)
+        and all(local_tool(t) for t in tools)
         and (
             choice in ("auto", "none", "required")
             or isinstance(choice, dict)
             and set(choice) == {"type", "name"}
             and choice["type"] == "function"
-            and any(t["name"] == choice["name"] for t in tools)
+            and any(function_tool(t) and t["name"] == choice["name"] for t in tools)
         )
     ):
         raise HTTPException(400, "unsupported subscription request options")
@@ -214,6 +232,35 @@ def chat_messages(data):
 
 
 TERMINALS = {"response.completed", "response.incomplete", "response.failed"}
+
+
+class StreamAudit:
+    """Use the server request ID on the native iterator's private logging copy."""
+    def __init__(self, native, grant):
+        self.native = native
+        self.grant = grant
+
+    def __getattr__(self, name):
+        return getattr(self.native, name)
+
+    async def dispatch_success_handlers(self, event, **kwargs):
+        response = event.response.model_copy(update={"id": self.grant.request_id})
+        await self.native.dispatch_success_handlers(event.model_copy(update={"response": response}), **kwargs)
+
+    async def record_failed_terminal(self):
+        from litellm.proxy.hooks.proxy_track_cost_callback import _ProxyDBLogger
+
+        # The Responses client receives a typed failure terminal with HTTP 200.
+        # The outer proxy therefore never enters its HTTP failure hook.
+        details = self.native.model_call_details
+        data = {key: details[key] for key in ("call_type", "combined_usage_object", "response_cost",
+                                               "standard_logging_object") if key in details}
+        data.update(model=self.grant.model, litellm_call_id=self.grant.request_id,
+                    litellm_logging_obj=self.native, custom_llm_provider="chatgpt",
+                    metadata={"model_info": {"id": self.native.model_call_details.get("litellm_params", {})
+                                             .get("litellm_metadata", {}).get("model_info", {}).get("id")}})
+        await _ProxyDBLogger().async_post_call_failure_hook(
+            data, RuntimeError("subscription upstream failed"), self.grant.identity)
 
 
 async def terminal_events(source):
@@ -246,6 +293,8 @@ async def terminal_events(source):
         if failed is not None and failed.type == "response.failed" and failed.response.status == "failed":
             payload = failed.model_dump(exclude_unset=True)
             payload["response"]["error"] = {"code": "server_error", "message": "subscription upstream failed"}
+            if source.logging_obj.grant.route_type == "aresponses":
+                await source.logging_obj.record_failed_terminal()
             yield type(failed).model_validate(payload)
             return
         raise RuntimeError("subscription upstream interrupted") from None
@@ -256,6 +305,7 @@ class OwnerRouter(litellm.Router):
     def __init__(self, store, routes):
         self.routes = routes
         self.store = store
+        self.transport = OwnerHTTP()
         super().__init__(
             model_list=[
                 {
@@ -285,14 +335,24 @@ class OwnerRouter(litellm.Router):
             provider, deployment = self.routes[grant.model]
             # Construct provider kwargs after selection. None of the request's route,
             # credentials, callbacks, cache controls or destination headers cross here.
-            lease = CredentialLease(self.store)
+            options = request_options(selected)
+            try:
+                snapshot = await asyncio.to_thread(self.store.snapshot)
+            except Exception:
+                raise HTTPException(502, "subscription credential unavailable") from None
+            if not grant.active:
+                deny()
+            lease = CredentialLease(snapshot)
             context = credential.set(lease)
             try:
                 logging.getLogger(__name__).info("subscription dispatch subject=%s", grant.subject)
                 result = await original_function(
                     model=provider,
-                    **request_options(selected),
+                    **{**options, "stream": True},
+                    litellm_call_id=grant.request_id,
                     api_base=CHATGPT_API_BASE,
+                    client=self.transport,
+                    extra_headers={"Authorization": "[private]", "ChatGPT-Account-Id": "[private]"},
                     caching=False,
                     cache={"no-cache": True, "no-store": True},
                     litellm_metadata={
@@ -300,11 +360,14 @@ class OwnerRouter(litellm.Router):
                         "user_api_key_alias": grant.subject,
                         "user_api_key_user_id": grant.identity.user_id,
                         "user_api_key_team_id": grant.identity.team_id,
+                        "user_api_key_org_id": grant.identity.org_id,
+                        "user_api_key_budget_reservation": grant.identity.budget_reservation,
                         "model_info": {"id": deployment},
                     },
                 )
-                lease.store = None
+                lease.snapshot = None
                 grant.upstream = result.response
+                result.logging_obj = StreamAudit(result.logging_obj, grant)
                 events = terminal_events(result)
                 if selected.get("stream"):
                     return events
@@ -314,7 +377,7 @@ class OwnerRouter(litellm.Router):
             except Exception:  # noqa: BLE001 - upstream errors can include credential material
                 raise HTTPException(502, "subscription upstream failed") from None
             finally:
-                lease.store = None
+                lease.snapshot = None
                 credential.reset(context)
 
         return await super()._aresponses_with_streaming_fallbacks(guarded, **kwargs)
@@ -350,7 +413,7 @@ def install(app, directory, approved, verified_models):
             self, model, input, response_api_optional_request_params, litellm_params, headers
         )
         lease = credential.get()
-        if lease is not None and lease.store is not None:
+        if lease is not None and lease.snapshot is not None:
             for field in ("parallel_tool_calls", "text"):
                 if field in response_api_optional_request_params:
                     body[field] = response_api_optional_request_params[field]

@@ -1,14 +1,22 @@
 """Exclusive worker-side storage for LiteLLM's native, rotating ChatGPT credential."""
 
 import fcntl
+import hashlib
 import json
 import os
 import stat
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from litellm.llms.chatgpt.authenticator import TOKEN_EXPIRY_SKEW_SECONDS, Authenticator
+
+
+@dataclass(frozen=True, repr=False)
+class AccessSnapshot:
+    access_token: str
+    account_id: str
 
 
 class OwnerStore(Authenticator):
@@ -33,17 +41,23 @@ class OwnerStore(Authenticator):
         if not directory and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
             raise PermissionError("invalid subscription credential file")
 
-    def _record(self):
+    def _check_owner(self):
         if os.getpid() != self.pid:
             raise RuntimeError("owner process changed")
         self._private(self.fd, directory=True)
+
+    def _record(self):
+        self._check_owner()
         try:
             os.stat(".refreshing", dir_fd=self.fd, follow_symlinks=False)
         except FileNotFoundError:
             pass
         else:
             raise RuntimeError("incomplete refresh requires reconciliation")
-        fd = os.open("auth.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+        return self._read_record("auth.json")
+
+    def _read_record(self, name):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
         with os.fdopen(fd) as file:
             self._private(fd)
             record = json.load(file)
@@ -60,6 +74,52 @@ class OwnerStore(Authenticator):
         if type(data.get("expires_at")) not in (int, float) or not (0 < data["expires_at"] < float("inf")):
             raise RuntimeError("invalid subscription expiry")
 
+    @staticmethod
+    def _digest(data):
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+    def _journal(self, flags):
+        fd = os.open(".refreshing", flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=self.fd)
+        file = os.fdopen(fd, "r" if flags == os.O_RDONLY else "a")
+        try:
+            self._private(fd)
+        except BaseException:
+            file.close()
+            raise
+        return file
+
+    @staticmethod
+    def _log_digest(file, digest):
+        file.write(digest + "\n")
+        file.flush()
+        os.fsync(file.fileno())
+
+    def _finish(self):
+        os.fsync(self.fd)
+        os.unlink(".refreshing", dir_fd=self.fd)
+        os.fsync(self.fd)
+
+    def reconcile(self):
+        """Explicit recovery, under both the process owner lock and the refresh mutex."""
+        with self.lock:
+            self._check_owner()
+            try:
+                with self._journal(os.O_RDONLY) as file:
+                    old, new = file.read(132).splitlines()
+                if old == new or any(len(value) != 64 for value in (old, new)):
+                    raise ValueError()
+                current = self._read_record("auth.json")
+                if self._digest(current) == old:
+                    stage = self._read_record(".auth.next")
+                    if stage["account_id"] != current["account_id"] or self._digest(stage) != new:
+                        raise ValueError()
+                    os.replace(".auth.next", "auth.json", src_dir_fd=self.fd, dst_dir_fd=self.fd)
+                elif self._digest(current) != new:
+                    raise ValueError()
+                self._finish()
+            except Exception:
+                raise RuntimeError("subscription refresh requires reconciliation") from None
+
     def _write_auth_file(self, data):
         # Called by the native _refresh_tokens inside the process-wide transaction.
         self._validate(data)
@@ -73,34 +133,38 @@ class OwnerStore(Authenticator):
                 json.dump(data, file)
                 file.flush()
                 os.fsync(file.fileno())
-            os.replace(".auth.next", "auth.json", src_dir_fd=self.fd, dst_dir_fd=self.fd)
-            os.fsync(self.fd)
-        finally:
+        except BaseException:
             try:
                 os.unlink(".auth.next", dir_fd=self.fd)
             except FileNotFoundError:
                 pass
+            raise
+        with self._journal(os.O_WRONLY | os.O_APPEND) as file:
+            self._log_digest(file, self._digest(data))
+        os.fsync(self.fd)
+        os.replace(".auth.next", "auth.json", src_dir_fd=self.fd, dst_dir_fd=self.fd)
 
-    def get_access_token(self):
+    def snapshot(self):
         with self.lock:
             data = self._record()
             if time.time() < data["expires_at"] - TOKEN_EXPIRY_SKEW_SECONDS:
-                return data["access_token"]
+                return AccessSnapshot(data["access_token"], data["account_id"])
             # Durable marker prevents reusing a possibly spent refresh after an
             # ambiguous exchange, disk failure or process death.
-            marker = os.open(".refreshing", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=self.fd)
-            os.close(marker)
+            with self._journal(os.O_WRONLY | os.O_CREAT | os.O_EXCL) as file:
+                self._log_digest(file, self._digest(data))
             os.fsync(self.fd)
             self._refresh_account = data["account_id"]
             try:
                 new = self._refresh_tokens(data["refresh_token"])
-                os.unlink(".refreshing", dir_fd=self.fd)
-                os.fsync(self.fd)
-                return new["access_token"]
+                self._finish()
+                return AccessSnapshot(new["access_token"], data["account_id"])
             except Exception:  # noqa: BLE001 - sanitize provider and filesystem errors
                 # Native exceptions may incorporate the upstream response body.
                 raise RuntimeError("subscription refresh requires reconciliation") from None
 
+    def get_access_token(self):
+        return self.snapshot().access_token
+
     def get_account_id(self):
-        with self.lock:
-            return self._record()["account_id"]
+        return self.snapshot().account_id

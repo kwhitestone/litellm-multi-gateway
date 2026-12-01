@@ -8,6 +8,7 @@ import secrets
 import sys
 import tempfile
 import time
+import threading
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
@@ -138,7 +139,8 @@ async def main():
     failing = set()
 
     bodies = []
-    expected_access = "fixture"
+    expected_access = "fixture-access-" + secrets.token_hex(8)
+    fixture_refresh = "fixture-refresh-" + secrets.token_hex(8)
 
     async def wire(self, request, **kwargs):
         if request.url.host == "chatgpt.com":
@@ -232,9 +234,9 @@ async def main():
     record.write_text(
         json.dumps(
             {
-                "access_token": "fixture",
+                "access_token": expected_access,
                 "id_token": "fixture",
-                "refresh_token": "fixture",
+                "refresh_token": fixture_refresh,
                 "expires_at": 4000000000,
                 "account_id": "fixture",
             }
@@ -261,7 +263,7 @@ async def main():
         original = httpx.AsyncClient.send
 
         async def send(self, req, **kw):
-            if self is app:
+            if self is app or (sys.argv[1:] == ["client", "postgres"] and req.url.host in ("127.0.0.1", "localhost", "::1")):
                 return await original(self, req, **kw)
             return await wire(self, req, **kw)
 
@@ -291,6 +293,75 @@ async def main():
             from manage.subscription_owner import install
 
             install(proxy.app, root, {k: hash_token(hash_token(keys[k])) for k in LABELS}, ["gpt-fixture-a", "gpt-fixture-b"])
+            if sys.argv[1:] == ["client", "postgres"]:
+                from postgres_audit import check
+                await check(app, keys, PUBLIC, bodies, attempts, [expected_access, fixture_refresh])
+                return
+            if sys.argv[1:] == ["client", "failure_audit"]:
+                from failure_audit import check
+                await check(app, keys[LABELS[0]], PUBLIC, [expected_access, fixture_refresh, *keys.values()])
+                return
+            if sys.argv[1:] == ["client", "cli"]:
+                from cli_roundtrip import check
+                await check(proxy.app, PUBLIC, keys[LABELS[0]], bodies)
+                return
+            if sys.argv[1:] == ["client", "refresh_progress"]:
+                from client import disconnect
+
+                # Open two real ASGI streams while the old snapshot is still valid.
+                active = asyncio.create_task(call(LABELS[0], extra={"stream": True, "input": "cancel"}))
+                async with asyncio.timeout(10):
+                    while not bodies:
+                        await asyncio.sleep(0.01)
+                    streaming = bodies[-1]
+                    await streaming.reading.wait()
+                cancel_now = asyncio.Event()
+                cancel_ready = asyncio.Event()
+                cancelling = asyncio.create_task(disconnect(app, keys[LABELS[0]], PUBLIC, bodies,
+                                                            "cancel", cancel_ready, cancel_now))
+                await asyncio.wait_for(cancel_ready.wait(), 10)
+                from litellm.llms.chatgpt.authenticator import Authenticator
+                data = json.loads(record.read_text())
+                data["expires_at"] = 1
+                record.write_text(json.dumps(data))
+                entered = threading.Event()
+                release = threading.Event()
+                calls = []
+                loop_thread = threading.get_ident()
+
+                def slow(store, refresh_token):
+                    calls.append(threading.get_ident())
+                    entered.set()
+                    if not release.wait(5):
+                        raise TimeoutError("refresh blocked gateway")
+                    new = dict(data, expires_at=4000000000, access_token="fresh", refresh_token="rotated")
+                    store._write_auth_file(new)
+                    return new
+
+                with patch.object(Authenticator, "_refresh_tokens", slow):
+                    pending = asyncio.create_task(call(LABELS[1]))
+                    try:
+                        assert await asyncio.to_thread(entered.wait, 10)
+                        assert calls == [calls[0]] and calls[0] != loop_thread
+                        pending.cancel()
+                        await asyncio.gather(pending, return_exceptions=True)
+                        queued = asyncio.create_task(call(LABELS[2]))
+                        legacy = await call("wide", LEGACY, "/v1/chat/completions")
+                        assert legacy.status_code == 200 and attempts[-1] == "legacy"
+                        cancel_now.set()
+                        await asyncio.wait_for(cancelling, 2)
+                        streaming.release.set()
+                        assert b"response.completed" in (await asyncio.wait_for(active, 2)).content
+                        assert not queued.done()
+                        expected_access = "fresh"
+                    finally:
+                        release.set()
+                        cancel_now.set()
+                        streaming.release.set()
+                    assert (await queued).status_code == 200
+                    assert len(calls) == 1 and json.loads(record.read_text())["refresh_token"] == "rotated"
+                print("CHECK refresh_thread_old_route_sse_cancellation_singleflight", flush=True)
+                return
             if client_suite:
                 from client import check
                 await check(app, keys, PUBLIC, bodies, attempts, sys.argv[2:])
@@ -544,7 +615,7 @@ async def main():
 
             def refresh(req):
                 assert str(req.url) == native.CHATGPT_OAUTH_TOKEN_URL
-                assert json.loads(req.content)["refresh_token"] == "fixture"
+                assert json.loads(req.content)["refresh_token"] == fixture_refresh
                 rotations.append(1)
                 time.sleep(0.04)
                 return httpx.Response(

@@ -90,7 +90,86 @@ def check():
         pass
     else:
         raise AssertionError("restart reused an uncertain refresh")
-    assert not (root / ".auth.next").exists()
+    stage = root / ".auth.next"
+    assert stage.is_file() and stage.stat().st_mode & 0o777 == 0o600
+    assert json.loads(stage.read_text())["refresh_token"] == "rotated"
+    staged = stage.read_bytes()
+    damaged = json.loads(staged)
+    damaged["account_id"] = "other"
+    stage.write_text(json.dumps(damaged))
+    try:
+        next_owner.reconcile()
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("reconciled mismatched stage")
+    assert json.loads(record.read_text()) == current
+    stage.write_bytes(staged)
+    next_owner.reconcile()
+    assert next_owner.snapshot().access_token == jwt
+    assert json.loads(record.read_text())["refresh_token"] == "rotated"
+    assert not stage.exists() and not (root / ".refreshing").exists()
+    record.write_text(json.dumps(current))
+    sync = os.fsync
+
+    def fail_after_replace(fd):
+        if fd == next_owner.fd and json.loads(record.read_text())["refresh_token"] == "rotated":
+            raise OSError("fixture directory sync")
+        sync(fd)
+
+    with httpx.Client(transport=httpx.MockTransport(upstream)) as client, patch.object(native, "_get_httpx_client", return_value=client):
+        with patch("os.fsync", side_effect=fail_after_replace):
+            try:
+                next_owner.snapshot()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("uncertain directory commit accepted")
+        os.close(next_owner.fd)
+        reopened = OwnerStore(root)
+        reopened.reconcile()
+        assert reopened.snapshot().access_token == jwt and len(attempts) == 3
+        record.write_text(json.dumps(current))
+        with patch.object(reopened, "_refresh_tokens", side_effect=RuntimeError("private-fixture-diagnostic")):
+            try:
+                reopened.snapshot()
+            except RuntimeError as exc:
+                assert "private-fixture" not in str(exc)
+        for operation in (reopened.reconcile, reopened.snapshot):
+            try:
+                operation()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("unknown exchange reused old record")
+        assert len(attempts) == 3
+        with tempfile.TemporaryDirectory() as other:
+            partial = OwnerStore(Path(other))
+            source = Path(other) / "auth.json"
+            source.write_text(json.dumps(current))
+            source.chmod(0o600)
+
+            def fail_file_sync(fd):
+                if os.readlink(f"/proc/self/fd/{fd}").endswith("/.auth.next"):
+                    raise OSError("fixture incomplete file")
+                sync(fd)
+
+            with patch("os.fsync", side_effect=fail_file_sync):
+                try:
+                    partial.snapshot()
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError("uncommitted stage accepted")
+            assert not (Path(other) / ".auth.next").exists()
+            assert (Path(other) / ".refreshing").exists()
+            try:
+                partial.reconcile()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("partial write reconciled")
+            assert len(attempts) == 4
     with tempfile.TemporaryDirectory() as empty:
         fresh = OwnerStore(Path(empty))
         with patch.object(native.Authenticator, "_login_device_code", side_effect=AssertionError) as login:
@@ -113,6 +192,8 @@ def check():
                 "second_owner_denied": True,
                 "mode": "0600",
                 "failed_replace_latched": True,
+                "replace_and_directory_sync_recovered": True,
+                "lost_exchange_latched": True,
             }
         )
     )
