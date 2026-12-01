@@ -17,7 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from litellm.llms.chatgpt.authenticator import Authenticator
 from litellm.llms.chatgpt.common_utils import CHATGPT_DEVICE_VERIFY_URL
 
-from . import auth, subscription_pgstore as pgstore
+from . import auth, subscription_pgstore as pgstore, subscription_proxy
 
 def same_origin(request: Request):
     # SameSite=lax still admits sibling subdomains; browsers always send Sec-Fetch-Site.
@@ -26,6 +26,7 @@ def same_origin(request: Request):
         raise HTTPException(403, "cross-site request refused")
 
 
+subscription_proxy.install()  # login + refresh egress; no-op without SUBSCRIPTION_HTTPS_PROXY
 router = APIRouter(prefix="/manage", dependencies=[Depends(auth.require_session), Depends(same_origin)])
 NO_STORE = {"Cache-Control": "no-store"}
 _lock = threading.Lock()
@@ -36,6 +37,14 @@ log = logging.getLogger(__name__)
 
 
 def _failure_kind(exc):
+    """Secret-free category; with a subscription proxy, network/timeout failures are tagged via-proxy/."""
+    kind, chain = _base_kind(exc)
+    if subscription_proxy.url() and kind.startswith(("network/", "timeout")):
+        kind = "via-proxy/" + kind
+    return kind, chain
+
+
+def _base_kind(exc):
     """Secret-free category for a device-code failure; never uses exception messages."""
     chain = []
     while exc is not None and exc not in chain:  # native re-raises inside except: original is __context__
@@ -45,6 +54,8 @@ def _failure_kind(exc):
                         ("timeout", httpx.TimeoutException)):
         if any(isinstance(e, types) for e in chain):
             return kind, chain
+    if any(isinstance(e, subscription_proxy.ProxyConfigError) for e in chain):
+        return "proxy/misconfigured", chain
     for e in chain:
         if isinstance(e, httpx.HTTPStatusError):
             return f"rejected/http-{e.response.status_code}", chain

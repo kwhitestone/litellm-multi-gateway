@@ -26,10 +26,10 @@ COPY manage/ /app/manage/
 COPY server.py /app/server.py
 COPY requirements-manage.txt /app/requirements-manage.txt
 
-# 管理页依赖：jinja2/httpx/pyyaml 镜像已内置；psycopg2-binary 需补装（镜像无 pip，用 ensurepip 引导）
+# 管理页依赖：jinja2/httpx/pyyaml 镜像已内置；psycopg2-binary 需补装；socksio 供 SUBSCRIPTION_HTTPS_PROXY 用 socks5（镜像无 pip，用 ensurepip 引导）
 RUN python3 -m ensurepip >/dev/null 2>&1 \
-    && python3 -m pip install --no-cache-dir psycopg2-binary \
-    && python3 -c "import jinja2, httpx, yaml, psycopg2; print('manage deps OK')"
+    && python3 -m pip install --no-cache-dir psycopg2-binary socksio==1.0.0 \
+    && python3 -c "import jinja2, httpx, yaml, psycopg2, socksio; print('manage deps OK')"
 
 # 构建期生成 config.yaml（后端结构固化，密钥运行时从 env 读，不进镜像）
 RUN python3 gen_config.py gen-config --backends /app/backends.yaml /app/config.yaml

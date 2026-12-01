@@ -5,6 +5,8 @@ import httpx
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from openai._streaming import SSEDecoder
 
+from . import subscription_proxy
+
 ERROR = {"code": "server_error", "message": "subscription upstream failed"}
 
 
@@ -42,6 +44,12 @@ class OwnerStream(httpx.AsyncByteStream):
 
 
 class OwnerHTTP(AsyncHTTPHandler):
+    def create_client(self, timeout, event_hooks, ssl_verify=None, shared_session=None):
+        # chatgpt.com inference only; also used when the handler heals a closed client.
+        if subscription_proxy.url() is None:
+            return super().create_client(timeout, event_hooks, ssl_verify, shared_session)
+        return subscription_proxy.client(httpx.AsyncClient, timeout)
+
     async def post(self, url, *, headers, timeout, stream, json):
         from .subscription_owner import ScopedAuth
 
