@@ -25,6 +25,11 @@ if sys.argv[1] == "owner":
         ),
     )
 app = runpy.run_path("/app/server.py")["app"]
+if sys.argv[1] == "peer":
+    # Disabled/prepared state: no refs/models -> no overlay, but the admin login entry exists.
+    paths = {getattr(r, "path", "") for r in app.routes}
+    assert "/manage/api/subscription/login" in paths and "/manage/subscription" in paths
+
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
 assert (user_api_key_auth in app.dependency_overrides) == (sys.argv[1] == "owner")

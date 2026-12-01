@@ -96,18 +96,29 @@ except Exception as exc:
 # 1. import LiteLLM 的 app（会触发 config.yaml 加载 + 路由注册）
 from litellm.proxy.proxy_server import app  # noqa: E402
 
-# Optional local owner overlay. Shared PG and regenerated backend lists never contain it.
-if os.environ.get("SUBSCRIPTION_OWNER_DIR"):
+# Optional subscription owner overlay. Shared PG and regenerated backend lists never contain it.
+# Activation needs both approved key refs and verified models; otherwise every private name is denied
+# by the ordinary router (unknown model). The credential is a local private dir or, by default, PG.
+if os.environ.get("SUBSCRIPTION_APPROVED_REFS") and os.environ.get("SUBSCRIPTION_VERIFIED_MODELS"):
     import json
-    from pathlib import Path
     from manage.subscription_owner import install
-    install(app, Path(os.environ["SUBSCRIPTION_OWNER_DIR"]),
+    if os.environ.get("SUBSCRIPTION_OWNER_DIR"):
+        from pathlib import Path
+        from manage.subscription_store import OwnerStore
+        _owner_store = OwnerStore(Path(os.environ["SUBSCRIPTION_OWNER_DIR"]))
+    else:
+        from manage.subscription_pgstore import PgOwnerStore
+        _owner_store = PgOwnerStore()
+    install(app, _owner_store,
             json.loads(os.environ["SUBSCRIPTION_APPROVED_REFS"]),
             json.loads(os.environ["SUBSCRIPTION_VERIFIED_MODELS"]))
 
 # 2. 挂自建管理页
 from manage.routes import router as manage_router  # noqa: E402
 app.include_router(manage_router)
+# Admin-only subscription login (master manage session); PG-backed credential.
+from manage.subscription_login import router as subscription_login_router  # noqa: E402
+app.include_router(subscription_login_router)
 
 # 2.5 backends 实时同步协程：把 PG 里的真相源与容器内 /app/backends.yaml 持续对齐，
 # 变更后热重载路由表（不重启）。没配 DATABASE_URL 时不启（纯镜像模式没有真相源）。

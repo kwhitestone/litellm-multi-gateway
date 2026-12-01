@@ -28,7 +28,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.http_parsing_utils import _read_request_body
 
 from .subscription_transport import OwnerHTTP
-from .subscription_store import AccessSnapshot, OwnerStore
+from .subscription_store import AccessSnapshot
 
 PUBLIC_PREFIX = "codex_subscription-"
 DEPLOYMENT_PREFIX = "subscription-owner-4002"
@@ -383,7 +383,7 @@ class OwnerRouter(litellm.Router):
         return await super()._aresponses_with_streaming_fallbacks(guarded, **kwargs)
 
 
-def install(app, directory, approved, verified_models):
+def install(app, store, approved, verified_models):
     routes = model_routes(verified_models)
     if version("litellm") != "1.98.0" or user_api_key_auth in app.dependency_overrides:
         raise RuntimeError("unexpected gateway dependency configuration")
@@ -394,7 +394,6 @@ def install(app, directory, approved, verified_models):
     ):
         raise ValueError("expected three distinct approved key identity references")
     subjects = {ref: label for label, ref in approved.items()}
-    store = OwnerStore(directory)
 
     # 1.98 also calls the Chat config during registration, pricing and selection.
     # Responses authenticates at validate_environment. Keep discovery credential-free.

@@ -6,7 +6,7 @@ image=sha256:a414377fed7c8fad228e90d87e9911823c74ba88be4c7f3553df462c85d966b9
 mounts=()
 network=none
 pg_env=()
-if [[ "${*:1:3}" == "gateway client postgres" ]]; then
+if [[ "${*:1:3}" == "gateway client postgres" || ${1:-} == pgstore ]]; then
   pg_image=sha256:0e5e5e1396de5a66a215a3b4b8e3fc87fb0a62ed4b353586c7be13cd20622536
   pg=$(sudo -n docker run --pull never --rm -d --network none --tmpfs /var/lib/postgresql/data \
     -e POSTGRES_HOST_AUTH_METHOD=trust "$pg_image" -c listen_addresses=127.0.0.1)

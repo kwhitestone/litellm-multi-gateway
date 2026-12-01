@@ -291,8 +291,9 @@ async def main():
             client_suite = sys.argv[1:2] == ["client"]
             before = {} if client_suite else await compare_routes()
             from manage.subscription_owner import install
+            from manage.subscription_store import OwnerStore
 
-            install(proxy.app, root, {k: hash_token(hash_token(keys[k])) for k in LABELS}, ["gpt-fixture-a", "gpt-fixture-b"])
+            install(proxy.app, OwnerStore(root), {k: hash_token(hash_token(keys[k])) for k in LABELS}, ["gpt-fixture-a", "gpt-fixture-b"])
             if sys.argv[1:] == ["client", "postgres"]:
                 from postgres_audit import check
                 await check(app, keys, PUBLIC, bodies, attempts, [expected_access, fixture_refresh])
