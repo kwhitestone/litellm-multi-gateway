@@ -181,7 +181,7 @@ def snapshot(stale_after=STALE_AFTER):
     counted = (not stale) and bool(rows)
     inflight = sum(r["inflight"] for r in fresh) if counted else None
     queued = sum(r["queued"] for r in fresh) if counted else None
-    lease_expired = sum(r["lease_expired_inflight"] for r in fresh)
+    lease_expired = sum(r["lease_expired_inflight"] for r in fresh) if counted else None
     gates = dict(admission_gates)
     for r in fresh:
         for scope, gate in (r["gates"] or {}).items():
