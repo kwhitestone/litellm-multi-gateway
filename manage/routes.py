@@ -163,7 +163,7 @@ def _with_headroom_flag(metadata: dict[str, Any], compress: bool) -> dict[str, A
 # ---------- 登录 / 登出 ----------
 
 _DESTINATIONS = {"/manage/", "/manage/subscription", "/manage/backends", "/manage/secrets", "/manage/test"}
-_LOGIN_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+_LOGIN_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "same-origin",
                   "Content-Security-Policy": "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}
 
 
