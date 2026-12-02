@@ -63,6 +63,10 @@ class Grant:
     admission: object = None
     disconnected: object = None
     recheck: object = None
+    # Realtime observation anchors (monotonic seconds). Never a secret.
+    observed_at: float = 0.0
+    first_event_at: float | None = None
+    first_content_at: float | None = None
 
 
 class SubscriptionTrace:
@@ -133,6 +137,33 @@ class SubscriptionTrace:
                                retry_after=error.get("headers", {}).get("retry-after"),
                                duration_ms=round((time.monotonic() - started) * 1000))
                 logging.getLogger("uvicorn.error").info("subscription_terminal %s", json.dumps(receipt))
+                if not grant.observed_at:
+                    grant.observed_at = started
+                _record_sample(grant, receipt)
+
+
+def _record_sample(grant, receipt):
+    """Best-effort realtime sample; identical classification to the terminal receipt."""
+    try:
+        from . import subscription_metrics as metrics
+        registry = metrics.current()
+        if registry is None:
+            return
+        base = grant.observed_at or None
+
+        def mark(value):
+            return round((value - base) * 1000) if value is not None and base is not None else None
+
+        wait = getattr(grant.admission, "waited_ms", None) if grant.admission is not None else None
+        registry.record(dict(
+            model=grant.model, label=grant.subject, status=receipt["status"],
+            origin=receipt["origin"], error_code=receipt["error_code"],
+            wait_ms=wait, first_event_ms=mark(grant.first_event_at),
+            first_content_ms=mark(grant.first_content_at),
+            duration_ms=receipt["duration_ms"], ended_at=time.time()))
+        registry.ticket_close(grant.request_id)
+    except Exception:  # noqa: BLE001 - monitoring must never break inference
+        logging.getLogger("uvicorn.error").error("subscription_metrics_sample_failed")
 
 
 @dataclass
@@ -579,6 +610,15 @@ def install(app, store, approved=None, verified_models=None, *, policy=None, adm
         policy = StaticAllowlist(subjects, models)
     app.add_middleware(SubscriptionTrace)
     app.state.subscription_allowlist = policy
+    if admission is not None:
+        # Realtime observer: best-effort heartbeats; never on the inference path.
+        try:
+            from . import subscription_metrics as metrics
+            metrics.ensure_table()
+            metrics.activate()
+            metrics.current().start_heartbeat()
+        except Exception:  # noqa: BLE001 - monitoring must not gate the overlay
+            logging.getLogger("uvicorn.error").error("subscription_metrics_unavailable")
 
     async def current_policy():
         try:

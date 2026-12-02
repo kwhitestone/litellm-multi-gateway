@@ -165,6 +165,8 @@ class RequestAdmission:
         self.heartbeat = None
         self.closed = False
         self.overloads = {}
+        self.waited_ms = None
+        self._metrics_ticket_open = False
 
     async def update(self, action, **fields):
         # Finish the short transaction before cancellation can race its cleanup.
@@ -182,6 +184,8 @@ class RequestAdmission:
     async def enter(self):
         deadline = time.monotonic() + self.store.max_wait
         waited = False
+        entered_at = time.monotonic()
+        self._metrics_open('wait')
         while True:
             try:
                 if waited and await self.grant.disconnected():
@@ -194,6 +198,9 @@ class RequestAdmission:
                 if waited and (time.monotonic() >= deadline or await self.grant.disconnected()):
                     result = await self.update('timeout')
                     self.reject('subscription_cooldown_timeout', result.retry, 429)
+                if waited:
+                    self.waited_ms = round((time.monotonic() - entered_at) * 1000)
+                self._metrics_open('run')
                 self.heartbeat = asyncio.create_task(self.beat())
                 return waited
             if result.state == 'duplicate':
@@ -203,13 +210,37 @@ class RequestAdmission:
             waited = True
             await asyncio.sleep(max(0, min(0.5, deadline-time.monotonic())))
 
+    def _metrics_open(self, phase):
+        # Realtime observation only; every failure is swallowed by the registry.
+        try:
+            from . import subscription_metrics as metrics
+            registry = metrics.current()
+            expires = time.time() + LEASE if phase == 'run' else None
+            if registry is not None and not self._metrics_ticket_open:
+                registry.ticket_open(self.grant.request_id, self.grant.model, phase, expires=expires)
+                self._metrics_ticket_open = True
+            elif registry is not None:
+                registry.ticket_phase(self.grant.request_id, phase, expires=expires)
+        except Exception:  # noqa: BLE001
+            pass
+
     async def beat(self):
         while True:
             await asyncio.sleep(LEASE / 3)
             try:
                 await self.update('beat')
+                self._metrics_renew()
             except Exception:
                 log.error('subscription_admission_heartbeat_failed request_id=%s', self.grant.request_id)
+
+    def _metrics_renew(self):
+        try:
+            from . import subscription_metrics as metrics
+            registry = metrics.current()
+            if registry is not None:
+                registry.ticket_phase(self.grant.request_id, 'run', expires=time.time() + LEASE)
+        except Exception:  # noqa: BLE001
+            pass
 
     async def overload(self, delay, account):
         if account in self.overloads and (delay is None or delay == self.overloads[account]):
@@ -226,6 +257,15 @@ class RequestAdmission:
                 if previous is None or end > previous[1]:
                     self.store.pending[key] = (self.grant.request_id, end)
             log.error('subscription_cooldown_write_failed request_id=%s', self.grant.request_id)
+        self._metrics_gate(account)
+
+    def _metrics_gate(self, account):
+        try:
+            from . import subscription_metrics as metrics
+            delay = self.overloads.get(account, FALLBACK_DELAY)
+            metrics.record_gate('*' if account else self.grant.model, time.time() + delay)
+        except Exception:  # noqa: BLE001
+            pass
 
     async def close(self):
         if self.closed:

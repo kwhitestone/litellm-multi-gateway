@@ -1,0 +1,92 @@
+<section id="realtime-panel" aria-labelledby="realtime-title">
+<style>
+#realtime-panel{font:15px/1.55 system-ui,sans-serif;max-width:76rem;margin:1.5rem 0;padding:1rem;border:1px solid #bbc5d1;border-radius:8px}
+#realtime-panel header{display:flex;gap:1rem;align-items:center}
+#realtime-panel h3,#realtime-panel h4{margin:.5rem 0}
+#realtime-panel table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+#realtime-panel th,#realtime-panel td{padding:.35rem .65rem;text-align:right;border-bottom:1px solid #cad0d7;white-space:nowrap}
+#realtime-panel th:first-child,#realtime-panel td:first-child{text-align:left}
+#realtime-panel .scroll{overflow-x:auto}
+#realtime-panel .warning{font-weight:600;color:#9a4300}
+#realtime-panel label{display:inline-flex;gap:.4rem;align-items:center}
+</style>
+<header><h3 id="realtime-title">实时观测</h3>
+<button id="realtime-refresh" type="button">立即刷新</button>
+<label><input type="checkbox" id="realtime-auto" checked>每 10 秒自动刷新</label></header>
+<p id="realtime-message" role="status"></p>
+<h4>当前在途与冷却</h4><p id="realtime-time"></p><div id="realtime-live" class="scroll"></div>
+<h4>近期错误分类</h4><div id="realtime-errors" class="scroll"></div>
+<h4>首字延迟（最近 5 分钟中位数）</h4><div id="realtime-latency" class="scroll"></div>
+<p>在途=本 Pod 心跳内运行中的真实请求（租约过期单独标注）；缺样本显示「未知」，不按 0 处理。统计窗口：延迟取最近 5 分钟终态样本，错误分类取本 Pod 保留的最近样本。切离本页签时自动暂停刷新。</p>
+</section>
+<script>
+(() => {
+ const $ = id => document.getElementById(id);
+ const fmt = new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'medium'});
+ const num = x => x == null ? '未知' : x.toLocaleString('zh-CN');
+ const button = $('realtime-refresh');
+ let result = null, retrievalFailed = false, timer = null;
+ function table(target, headers, rows) {
+   const t = document.createElement('table'), head = t.createTHead().insertRow();
+   headers.forEach(text => { const th=document.createElement('th'); th.scope='col'; th.textContent=text; head.append(th); });
+   const body = t.createTBody();
+   rows.forEach(cells => { const row=body.insertRow(); cells.forEach(text => {row.insertCell().textContent=text;}); });
+   target.replaceChildren(t);
+ }
+ function render() {
+   if (!result) return;
+   const live = $('realtime-live');
+   const unknown = result.inflight == null || result.queued == null;
+   const expired = unknown || result.fresh === false || retrievalFailed ||
+     (result.updated_at && Date.now()-Date.parse(result.updated_at) >= result.max_age_seconds*1000);
+   const time = $('realtime-time');
+   time.className = expired ? 'warning' : '';
+   time.textContent = (expired ? '已过期 · ' : '') + '采样时间（北京时间）' +
+     (result.updated_at ? fmt.format(new Date(result.updated_at)) : '未知');
+   if (result.stale_pods > 0) time.textContent += ' · ' + result.stale_pods + ' 个上报源失联（计数不可靠，显示为未知）';
+   const gates = Object.entries(result.gates || {});
+   const gateText = gates.length ? gates.map(([scope, g]) => scope + ' 剩余 ' + num(g.remaining_seconds) + ' 秒').join('；') : '无';
+   const rows = [
+     ['当前在途并发', unknown ? '未知' : num(result.inflight)],
+     ['排队中', unknown ? '未知' : num(result.queued)],
+     ['租约已过期的在途（边界）', num(result.lease_expired_inflight)],
+     ['共享冷却', gateText],
+     ['上报源', num(result.pods && result.pods.length)],
+   ];
+   table(live, ['指标','值'], rows);
+   const errors = $('realtime-errors');
+   const errows = Object.entries(result.errors || {}).map(([model, e]) => [
+     model, num(e.local_queue_rejected), num(e.upstream_overloaded), num(e.other_failed), num(e.cancelled)]);
+   if (errows.length) table(errors, ['模型','本地排队拒绝','上游过载','其他失败','已取消'], errows);
+   else errors.textContent = '窗口内暂无终态样本。';
+   const lat = $('realtime-latency');
+   const lrows = [];
+   for (const [model, statuses] of Object.entries(result.latency || {}))
+     for (const [status, m] of Object.entries(statuses))
+       lrows.push([model, status, num(m.first_event_ms && m.first_event_ms.p50),
+         num(m.first_content_ms && m.first_content_ms.p50), num(m.wait_ms && m.wait_ms.p50), num(m.count)]);
+   if (lrows.length) table(lat, ['模型','终态','首事件(ms)','首个内容增量(ms)','排队等待(ms)','样本数'], lrows);
+   else lat.textContent = '窗口内暂无延迟样本。';
+ }
+ async function load(manual) {
+   button.disabled = true; $('realtime-message').textContent = '正在读取…';
+   try {
+     const r = await fetch('/manage/api/subscription/realtime', {cache:'no-store', redirect:'error'});
+     if (!r.ok) throw Error();
+     result = await r.json(); retrievalFailed = false; $('realtime-message').textContent = '';
+   } catch {
+     retrievalFailed = true;
+     $('realtime-message').textContent = '读取失败，请确认管理员会话后刷新。';
+     const time = $('realtime-time'); time.className = 'warning';
+     if (result && result.updated_at) time.textContent = '已过期 · 采样时间（北京时间）' + fmt.format(new Date(result.updated_at));
+     else time.textContent = '当前不可用';
+   } finally { render(); button.disabled = false; }
+ }
+ function stop() { if (timer) { clearInterval(timer); timer = null; } }
+ function start() { stop(); if ($('realtime-auto').checked && !document.hidden) timer = setInterval(() => { if (!document.hidden) load(false); }, 10000); }
+ button.onclick = () => load(true);
+ $('realtime-auto').onchange = start;
+ document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); else start(); });
+ start(); load(false);
+})();
+</script>

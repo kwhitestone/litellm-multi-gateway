@@ -307,7 +307,7 @@ async def main():
             # Rebuild ASGI middleware after the pre-install comparison requests.
             proxy.app.middleware_stack = None
             admission = None
-            if sys.argv[1:] == ['client', 'backoff']:
+            if sys.argv[1:] in (['client', 'backoff'], ['client', 'realtime']):
                 from manage.subscription_backoff import PgAdmission
                 assert os.environ['BACKOFF_TEST_PRIVATE_PG'] == '1'
                 admission = PgAdmission(max_wait=0.15)
@@ -315,6 +315,10 @@ async def main():
             if sys.argv[1:] == ['client', 'backoff']:
                 from admission_wire import check
                 await check(call, admission, PUBLIC, attempts)
+                return
+            if sys.argv[1:] == ['client', 'realtime']:
+                from realtime_wire import check
+                await check(call, app, keys, PUBLIC, attempts, bodies)
                 return
             if sys.argv[1:] == ['client', 'web_search']:
                 from web_search import check

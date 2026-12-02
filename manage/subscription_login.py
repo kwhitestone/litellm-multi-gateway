@@ -276,8 +276,47 @@ def account_usage(refresh: bool = False):
     return JSONResponse(subscription_usage.dashboard(refresh), headers=NO_STORE)
 
 
+# Realtime observer: short TTL; a read failure surfaces as an explicit error status.
+REALTIME_TTL = 3
+STALE_GRACE = 7
+_realtime_state = {"snapshot": None, "at": 0.0, "error": None, "updated_at": None}
+
+
+def realtime_projection():
+    """Cached cross-pod snapshot; never triggers OAuth or owner refresh."""
+    from . import subscription_metrics as metrics
+    now = time.monotonic()
+    if _realtime_state["snapshot"] is None or now - _realtime_state["at"] >= REALTIME_TTL:
+        try:
+            snap = metrics.snapshot()
+            import datetime
+            _realtime_state.update(snapshot=snap, at=now, error=None,
+                                   updated_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+        except Exception:  # noqa: BLE001 - DB details stay out of the response
+            _realtime_state["error"] = "实时状态读取失败"
+            if _realtime_state["snapshot"] is None:
+                return dict(status="unavailable", updated_at=None, error=_realtime_state["error"],
+                            max_age_seconds=REALTIME_TTL + STALE_GRACE)
+    data = _realtime_state["snapshot"]
+    error = _realtime_state["error"]
+    if data is not None and not data.get("pods"):
+        # No pod ever published: unknown, not a zero-guess.
+        return dict(status="unavailable", updated_at=None, error="暂无上报源",
+                    max_age_seconds=REALTIME_TTL + STALE_GRACE, **data)
+    return dict(
+        status=("stale" if error else "fresh") if data is not None else "unavailable",
+        updated_at=_realtime_state["updated_at"],
+        error=error, max_age_seconds=REALTIME_TTL + STALE_GRACE, **data)
+
+
+@router.get("/api/subscription/realtime")
+def realtime_status():
+    return JSONResponse(realtime_projection(), headers=NO_STORE)
+
+
 @router.get("/subscription", response_class=HTMLResponse)
 def page():
     panel = Path(__file__).with_name("templates").joinpath("subscription_allowlist.html").read_text()
     usage = Path(__file__).with_name("templates").joinpath("subscription_usage.html").read_text()
-    return HTMLResponse(PAGE + usage + panel, headers=NO_STORE)
+    realtime = Path(__file__).with_name("templates").joinpath("subscription_realtime.html").read_text()
+    return HTMLResponse(PAGE + usage + realtime + panel, headers=NO_STORE)

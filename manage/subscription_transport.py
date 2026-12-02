@@ -13,6 +13,9 @@ from openai._streaming import SSEDecoder
 from . import subscription_proxy
 
 ERROR = {"code": "server_error", "message": "subscription upstream failed"}
+# Content increments (not mere protocol frames) counted as first content time.
+CONTENT_KINDS = ("response.output_text.delta", "response.function_call_arguments.delta",
+                 "response.reasoning_summary_text.delta")
 LOCAL_MESSAGES = {
     "upstream_premature_eof": "Subscription upstream ended before its terminal event.",
     "upstream_read_error": "The gateway could not read the subscription upstream stream.",
@@ -190,6 +193,10 @@ class OwnerStream(httpx.AsyncByteStream):
                         self.created_at = response["created_at"]
                 seq = frame.get("sequence_number")
                 self.sequence = max(self.sequence + 1, seq) if type(seq) is int else self.sequence + 1
+                if self.grant.first_event_at is None:
+                    self.grant.first_event_at = time.monotonic()
+                if self.grant.first_content_at is None and kind in CONTENT_KINDS:
+                    self.grant.first_content_at = time.monotonic()
                 yield b"data: " + json.dumps(frame, separators=(",", ":")).encode() + b"\n\n"
                 if kind in ("response.completed", "response.incomplete"):
                     return
