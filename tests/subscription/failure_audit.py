@@ -2,6 +2,9 @@
 import asyncio
 import json
 import logging
+from unittest.mock import patch
+
+from litellm.proxy import proxy_server as proxy
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
@@ -41,7 +44,15 @@ async def check(app, key, model, markers):
     logging.getLogger().addHandler(handler)
     logging.disable(logging.NOTSET)
     sdk = AsyncOpenAI(base_url="http://fixture/v1", http_client=app, api_key=key, max_retries=0)
-    frames = await consume(sdk, model=model, input="failed")
+    spend_rows = []
+    async def capture_write(**call):
+        # Use the exact native spend-row builder on the DB writer's arguments.
+        row = get_logging_payload(call["kwargs"], call["completion_response"], call["start_time"], call["end_time"])
+        scan("audit", row)
+        spend_rows.append(row)
+
+    with patch.object(proxy.proxy_logging_obj.db_spend_update_writer, "update_database", capture_write):
+        frames = await consume(sdk, model=model, input="overload")
     scan("client", [f.model_dump() for f in frames])
     assert frames[-1].response.status == "failed" and frames[-1].response.usage.total_tokens == 18
     async with asyncio.timeout(3):
@@ -55,3 +66,9 @@ async def check(app, key, model, markers):
     print("RECEIPT " + json.dumps(receipt), flush=True)
     assert len(observations) == 1 and not any(hits.values())
     assert identity and standard["status"] == "failure" and payload["total_tokens"] == 18 and payload["request_id"]
+
+    assert len(spend_rows) == 1
+    metadata = spend_rows[0]["metadata"]
+    if isinstance(metadata, str):
+        metadata = json.loads(metadata)
+    assert metadata["error_information"]["error_code"] == "server_is_overloaded"

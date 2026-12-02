@@ -388,8 +388,12 @@ class StreamAudit:
                     litellm_logging_obj=self.native, custom_llm_provider="chatgpt",
                     metadata={"model_info": {"id": self.native.model_call_details.get("litellm_params", {})
                                              .get("litellm_metadata", {}).get("model_info", {}).get("id")}})
-        await _ProxyDBLogger().async_post_call_failure_hook(
-            data, RuntimeError("subscription upstream failed"), self.grant.identity)
+        failure = RuntimeError("subscription upstream failed")
+        code = (self.grant.error or {}).get("code")
+        if code in {"server_is_overloaded", "upstream_read_error", "upstream_decode_error",
+                    "upstream_cancelled", "upstream_premature_eof", "context_length_exceeded", "rate_limit_exceeded"}:
+            failure.code = code
+        await _ProxyDBLogger().async_post_call_failure_hook(data, failure, self.grant.identity)
 
 
 async def terminal_events(source):

@@ -26,6 +26,7 @@ from litellm.llms.chatgpt.common_utils import (CHATGPT_API_BASE, CHATGPT_DEVICE_
 
 from . import auth, subscription_pgstore as pgstore, subscription_proxy
 from .subscription_allowlist import AllowlistError
+from . import subscription_usage
 
 def same_origin(request: Request):
     # SameSite=lax still admits sibling subdomains; browsers always send Sec-Fetch-Site.
@@ -282,7 +283,13 @@ st();setInterval(st,5000);setInterval(()=>{if(left>0){left--;tick();if(!left)st(
 </script>"""
 
 
+@router.get("/api/subscription/usage")
+def account_usage(refresh: bool = False):
+    return JSONResponse(subscription_usage.dashboard(refresh), headers=NO_STORE)
+
+
 @router.get("/subscription", response_class=HTMLResponse)
 def page():
     panel = Path(__file__).with_name("templates").joinpath("subscription_allowlist.html").read_text()
-    return HTMLResponse(PAGE + panel, headers=NO_STORE)
+    usage = Path(__file__).with_name("templates").joinpath("subscription_usage.html").read_text()
+    return HTMLResponse(PAGE + usage + panel, headers=NO_STORE)

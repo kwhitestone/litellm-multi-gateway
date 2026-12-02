@@ -1,0 +1,89 @@
+<section id="account-usage" aria-labelledby="usage-title">
+<style>
+#account-usage{font:15px/1.55 system-ui,sans-serif;max-width:76rem;margin:1.5rem 0;padding:1rem;border:1px solid #bbc5d1;border-radius:8px}
+#account-usage header{display:flex;gap:1rem;align-items:center}
+#account-usage h3,#account-usage h4{margin:.5rem 0}
+#account-usage table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+#account-usage th,#account-usage td{padding:.35rem .65rem;text-align:right;border-bottom:1px solid #cad0d7;white-space:nowrap}
+#account-usage th:first-child,#account-usage td:first-child{text-align:left}
+#account-usage .scroll{overflow-x:auto}
+#account-usage .warning{font-weight:600;color:#9a4300}
+</style>
+<header><h3 id="usage-title">账号用量</h3><button id="usage-refresh" type="button">刷新用量</button></header>
+<p id="usage-message" role="status"></p>
+<h4>官方订阅额度</h4><p id="official-time"></p><div id="official-result" class="scroll"></div>
+<h4>TEST 网关订阅请求</h4>
+<label>统计时段 <select id="usage-period"><option value="today">今日（北京时间）</option><option value="hour">最近 1 小时</option><option value="week">最近 7 天</option></select></label>
+<p id="gateway-time"></p><div id="gateway-result" class="scroll"></div>
+<p>各时段按请求开始时间统计。部分 token 有记录时显示已知小计和覆盖笔数。过载仅计有明确错误码的失败。</p>
+</section>
+<script>
+(() => {
+ const $ = id => document.getElementById(id);
+ const fmt = new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'medium'});
+ const time = iso => iso ? fmt.format(new Date(iso)) : '未知';
+ const num = x => x == null ? '未知' : x.toLocaleString('zh-CN');
+ const button = $('usage-refresh');
+ let result, retrievalFailed = false;
+ function table(target, headers, rows) {
+   const t = document.createElement('table'), head = t.createTHead().insertRow();
+   headers.forEach(text => { const th=document.createElement('th'); th.scope='col'; th.textContent=text; head.append(th); });
+   const body = t.createTBody();
+   rows.forEach(cells => { const row=body.insertRow(); cells.forEach(text => {row.insertCell().textContent=text;}); });
+   target.replaceChildren(t);
+ }
+ function timestamp(node, section) {
+   const expired = section.status !== 'fresh' || retrievalFailed ||
+     Date.now()-Date.parse(section.updated_at) >= result.ttl_seconds*1000;
+   node.className = expired ? 'warning' : '';
+   node.textContent = section.updated_at ? (expired?'已过期 · ':'')+'更新时间（北京时间）'+time(section.updated_at) : '当前不可用';
+   if (section.error) node.textContent += ' · '+section.error;
+ }
+ function render() {
+   if (!result) return;
+   const q=result.official, g=result.gateway, p=$('usage-period').value;
+   timestamp($('official-time'), q); timestamp($('gateway-time'), g);
+   const official=$('official-result'), gateway=$('gateway-result');
+   official.replaceChildren(); gateway.replaceChildren();
+   if(q.data) {
+     const plan=document.createElement('p'); plan.textContent='套餐　'+(q.data.plan || '未知');
+     if(q.data.windows.length) table(official,['额度窗口','周期','已用','剩余','重置时间（北京时间）'],
+       q.data.windows.map(w=>[w.bucket+' · '+(w.slot==='primary_window'?'主窗口':'次窗口'),
+         w.window_seconds==null?'未知':num(w.window_seconds/3600)+' 小时',
+         w.used_percent==null?'未知':num(w.used_percent)+'%', w.remaining_percent==null?'未知':num(w.remaining_percent)+'%',
+         w.reset_at==null?'未知':time(w.reset_at*1000)]));
+     else official.textContent='官方未提供可读窗口。';
+     official.prepend(plan);
+   }
+   if(g.data) {
+     const groups=g.data.periods[p];
+     $('gateway-time').textContent += ' · '+time(g.data.starts[p])+' 至 '+time(g.data.end)+'（不含结束时刻）';
+     const labels={all:'合计',lbw:'lbw',djq:'djq',wyl:'wyl',other:'其他 / 未归属'};
+     table(gateway,['分组','请求','成功','失败','已确认过载','过载归因未知','输入 token','输出 token','缓存 token'],
+       Object.entries(groups).map(([k,v])=>{
+         function tokens(name) {
+           const n=v[name+'_known'];
+           if(n===v.requests) return num(v[name]);
+           return n===0 ? '未知' : num(v[name])+'（'+num(n)+'/'+num(v.requests)+' 笔）';
+         }
+         return [labels[k],num(v.requests),num(v.success),num(v.failure),
+           v.overload_unknown && !v.overload_confirmed?'未知':num(v.overload_confirmed),
+           num(v.overload_unknown),tokens('input'),tokens('output'),tokens('cache')];
+       }));
+   }
+ }
+ async function load(manual) {
+   button.disabled=true; $('usage-message').textContent='正在读取…';
+   try {
+     const r=await fetch('/manage/api/subscription/usage'+(manual?'?refresh=true':''),{cache:'no-store',redirect:'error'});
+     if(!r.ok) throw Error();
+     result=await r.json(); retrievalFailed=false; $('usage-message').textContent='';
+   } catch { result=null; $('official-result').replaceChildren(); $('gateway-result').replaceChildren();
+     $('official-time').textContent='当前不可用'; $('gateway-time').textContent='当前不可用';
+     retrievalFailed=true; $('usage-message').textContent='读取失败，请确认管理员会话后刷新。'; }
+   finally { render(); button.disabled=false; }
+ }
+ button.onclick=()=>load(true); $('usage-period').onchange=render;
+ setInterval(render,10000); load(false);
+})();
+</script>
