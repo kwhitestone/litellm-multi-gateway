@@ -59,6 +59,10 @@ class Grant:
     error: dict | None = None
     status: str = "pending"
     http_status: int | None = None
+    origin: str = "local"
+    admission: object = None
+    disconnected: object = None
+    recheck: object = None
 
 
 class SubscriptionTrace:
@@ -71,6 +75,7 @@ class SubscriptionTrace:
         started = time.monotonic()
         cancel = None
         sent_end = False
+        error_body = None
 
         async def observed_receive():
             nonlocal cancel
@@ -80,14 +85,26 @@ class SubscriptionTrace:
             return message
 
         async def observed_send(message):
-            nonlocal sent_end, cancel
+            nonlocal sent_end, cancel, error_body
             grant = scope.get("subscription_grant")
             if grant and message["type"] == "http.response.start":
                 headers = [(k, v) for k, v in message["headers"] if k.lower() != b"x-request-id"]
                 headers.append((b"x-request-id", grant.request_id.encode()))
+                if message["status"] >= 400 and grant.http_status in (429, 502, 503) and grant.error:
+                    error_body = json.dumps({"error": {**grant.error, "origin": grant.origin,
+                                                       "request_id": grant.request_id}}).encode()
+                    headers = [(k,v) for k,v in headers if k.lower() not in
+                               (b"content-length", b"content-type", b"content-encoding", b"retry-after")]
+                    headers.extend([(b"content-type", b"application/json"),
+                                    (b"content-length", str(len(error_body)).encode())])
+                    message = {**message, "status": grant.http_status}
                 if message["status"] >= 400 and grant.error and "headers" in grant.error:
                     headers.append((b"retry-after", grant.error["headers"]["retry-after"].encode()))
                 message = {**message, "headers": headers}
+            if error_body is not None and message["type"] == "http.response.body":
+                if message.get("more_body"):
+                    return
+                message = {**message, "body": error_body}
             try:
                 await send(message)
             except OSError:
@@ -110,7 +127,7 @@ class SubscriptionTrace:
                     status = "cancelled" if cancel else "failed"
                 receipt = dict(request_id=grant.request_id, upstream_request_id=grant.upstream_id,
                                phase="stream" if grant.stream else "dispatch", status=status,
-                               error_code=error.get("code"), error_type=error.get("type"),
+                               origin=grant.origin, error_code=error.get("code"), error_type=error.get("type"),
                                cancel_source=cancel or ("upstream" if error.get("code") == "upstream_cancelled" else None),
                                downstream_finished=sent_end,
                                retry_after=error.get("headers", {}).get("retry-after"),
@@ -441,7 +458,7 @@ async def terminal_events(source):
         except Exception:
             logging.getLogger("uvicorn.error").error("subscription_audit_failed request_id=%s", grant.request_id)
     yield GenericEvent(type="error", sequence_number=failed.sequence_number - 1, code=error["code"],
-                       message=error["message"], param=None, **({"headers": error["headers"]} if "headers" in error else {}))
+                       message=error["message"], param=None, origin=grant.origin, request_id=grant.request_id, **({"headers": error["headers"]} if "headers" in error else {}))
     yield failed
 
 
@@ -449,7 +466,8 @@ SNAPSHOT_POOL = concurrent.futures.ThreadPoolExecutor(4, thread_name_prefix="sub
 
 
 class OwnerRouter(litellm.Router):
-    def __init__(self, store, routes):
+    def __init__(self, store, routes, admission=None):
+        self.admission = admission
         self.routes = routes
         self.store = store
         self.transport = OwnerHTTP()
@@ -483,13 +501,34 @@ class OwnerRouter(litellm.Router):
             # Construct provider kwargs after selection. None of the request's route,
             # credentials, callbacks, cache controls or destination headers cross here.
             options = request_options(selected)
-            try:
+
+            async def fresh_snapshot():
                 # Dedicated pool: slow DB/OAuth refresh never starves the shared default executor.
-                snapshot = await asyncio.get_running_loop().run_in_executor(SNAPSHOT_POOL, self.store.snapshot)
-            except Exception:
-                raise HTTPException(502, "subscription credential unavailable") from None
+                try:
+                    return await asyncio.get_running_loop().run_in_executor(SNAPSHOT_POOL, self.store.snapshot)
+                except Exception:
+                    raise HTTPException(502, "subscription credential unavailable") from None
+
+            snapshot = await fresh_snapshot()
             if not grant.active:
                 deny()
+            if self.admission is not None:
+                from .subscription_backoff import RequestAdmission
+                if grant.admission is not None:
+                    deny()
+                grant.admission = RequestAdmission(self.admission, grant, snapshot.account_id)
+                previous_account = snapshot.account_id
+                snapshot = None
+                waited = await grant.admission.enter()
+                if waited:
+                    await grant.recheck()
+                snapshot = await fresh_snapshot()
+                if snapshot.account_id != previous_account:
+                    grant.admission.reject('subscription_owner_changed', 1, 503)
+                if await grant.disconnected():
+                    raise asyncio.CancelledError
+                if not grant.active:
+                    deny()
             lease = CredentialLease(snapshot)
             context = credential.set(lease)
             try:
@@ -522,7 +561,7 @@ class OwnerRouter(litellm.Router):
                     if event.type in TERMINALS:
                         return event.response
             except Exception:  # noqa: BLE001 - upstream errors can include credential material
-                if grant.http_status in (429, 503) and grant.error:
+                if grant.http_status in (429, 502, 503) and grant.error:
                     raise HTTPException(grant.http_status, grant.error["code"]) from None
                 raise HTTPException(502, "subscription upstream failed") from None
             finally:
@@ -532,7 +571,7 @@ class OwnerRouter(litellm.Router):
         return await super()._aresponses_with_streaming_fallbacks(guarded, **kwargs)
 
 
-def install(app, store, approved=None, verified_models=None, *, policy=None):
+def install(app, store, approved=None, verified_models=None, *, policy=None, admission=None):
     if version("litellm") != "1.98.0" or user_api_key_auth in app.dependency_overrides:
         raise RuntimeError("unexpected gateway dependency configuration")
     if policy is None:
@@ -592,7 +631,7 @@ def install(app, store, approved=None, verified_models=None, *, policy=None):
 
     def router_for(models):
         if models not in routers:
-            router = OwnerRouter(store, model_routes(list(models)))
+            router = OwnerRouter(store, model_routes(list(models)), admission)
             routers.clear()
             routers[models] = router
         return routers[models]
@@ -662,6 +701,8 @@ def install(app, store, approved=None, verified_models=None, *, policy=None):
         route_type = "acompletion" if path in CHATS else "aresponses"
         grant = Grant(identity, label, model, route_type) if private and label else None
         if grant:
+            grant.disconnected = request.is_disconnected
+            grant.recheck = lambda: checked_router(grant)
             request.scope["subscription_grant"] = grant
         token = permit.set(grant)
         try:
@@ -670,6 +711,9 @@ def install(app, store, approved=None, verified_models=None, *, policy=None):
             permit.reset(token)
             if grant is not None:
                 grant.active = False
+                if grant.admission is not None:
+                    with anyio.CancelScope(shield=True):
+                        await grant.admission.close()
                 upstream, grant.upstream = grant.upstream, None
                 if upstream is not None:
                     with anyio.CancelScope(shield=True):
@@ -719,10 +763,37 @@ def install(app, store, approved=None, verified_models=None, *, policy=None):
                 or data.get("model") != grant.model
             ):
                 deny()
+            data["litellm_call_id"] = grant.request_id
+
             if route_type == "acompletion":
-                return chat_call(data, grant)
-            safe = {"model": grant.model, **request_options(data)}
-            return await native_route(safe, await checked_router(grant), None, route_type, user_api_key_dict)
+                call = chat_call(data, grant)
+            else:
+                safe = {"model": grant.model, **request_options(data)}
+                call = await native_route(safe, await checked_router(grant), None, route_type, user_api_key_dict)
+            if not inspect.isawaitable(call):
+                return call
+
+            async def private_call():
+                try:
+                    return await call
+                except Exception:
+                    # The outer HTTP failure hook can persist proxy_server_request
+                    # when prompt logging is enabled. Give it only the audit identity.
+                    start_time = data["litellm_logging_obj"].start_time
+                    data.clear()
+                    deployment = DEPLOYMENT_PREFIX + "-" + grant.model.removeprefix(PUBLIC_PREFIX)
+                    data.update(model=grant.model, custom_llm_provider="chatgpt",
+                                litellm_call_id=grant.request_id, metadata={"model_info": {"id": deployment}})
+                    # LiteLLM generates a different UUID if its outer logger is absent.
+                    logger, _ = litellm.utils.function_setup(original_function=route_type,
+                        rules_obj=litellm.utils.Rules(), start_time=start_time, **data)
+                    data["litellm_logging_obj"] = logger
+                    if grant.error and grant.http_status in (429, 502, 503):
+                        exc = HTTPException(grant.http_status, grant.error["code"])
+                        exc.code = grant.error["code"]
+                        raise exc from None
+                    raise
+            return private_call()
         if protected(data.get("model")):
             deny()
         return await native_route(data, llm_router, user_model, route_type, user_api_key_dict)

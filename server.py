@@ -121,7 +121,8 @@ if os.environ.get("DATABASE_URL") or (os.environ.get("SUBSCRIPTION_APPROVED_REFS
             models = json.loads(os.environ.get("SUBSCRIPTION_VERIFIED_MODELS", "[]"))
             return parse_seed(refs, models) if refs or models else ({}, [])
 
-        install(app, _owner_store, policy=PgAllowlist(seed=_subscription_seed))
+        from manage.subscription_backoff import PgAdmission
+        install(app, _owner_store, policy=PgAllowlist(seed=_subscription_seed), admission=PgAdmission.configured())
 
 # 2. 挂自建管理页
 from manage.routes import router as manage_router  # noqa: E402

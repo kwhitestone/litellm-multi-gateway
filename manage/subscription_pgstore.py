@@ -30,13 +30,13 @@ LOGIN_COLS = ("login_state TEXT", "login_encrypted TEXT", "login_flow TEXT", "lo
 LOGIN_CLEAR = "login_encrypted = NULL, login_flow = NULL, login_poller = NULL"
 
 
-def _connect():
+def _connect(timeout=10):
     url = secrets_store._db_url()
     if not url:
         raise RuntimeError("DATABASE_URL is not configured")
     import psycopg2
     # Bounded: a down DB must not pin worker threads for minutes.
-    return psycopg2.connect(url, connect_timeout=10, options="-c statement_timeout=15000 -c lock_timeout=10000")
+    return psycopg2.connect(url, connect_timeout=timeout, options=f"-c statement_timeout={timeout*1500} -c lock_timeout={timeout*1000}")
 
 
 _ready = False

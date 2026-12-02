@@ -161,6 +161,11 @@ async def main():
             if client_suite:
                 from client_wire import Body
                 data = json.loads(request.content)
+                if data["input"] == "overload_http":
+                    assert request.headers["accept-encoding"] == "identity"
+                    return httpx.Response(503, headers={"Retry-After":"2"}, json={"error":{
+                        "code":"server_is_overloaded", "type":"service_unavailable_error",
+                        "headers":{"retry-after":"1"}, "message":"private-fixture-diagnostic"}})
                 if data["input"] in ("rate_http", "rate_http_missing", "rate_http_invalid", "busy_http"):
                     headers = {"rate_http": {"Retry-After": "12"}, "rate_http_invalid": {"Retry-After": "-1"}}.get(data["input"], {})
                     return httpx.Response(503 if data["input"] == "busy_http" else 429,
@@ -301,7 +306,16 @@ async def main():
 
             # Rebuild ASGI middleware after the pre-install comparison requests.
             proxy.app.middleware_stack = None
-            install(proxy.app, OwnerStore(root), {k: hash_token(hash_token(keys[k])) for k in LABELS}, ["gpt-fixture-a", "gpt-fixture-b"])
+            admission = None
+            if sys.argv[1:] == ['client', 'backoff']:
+                from manage.subscription_backoff import PgAdmission
+                assert os.environ['BACKOFF_TEST_PRIVATE_PG'] == '1'
+                admission = PgAdmission(max_wait=0.15)
+            install(proxy.app, OwnerStore(root), {k: hash_token(hash_token(keys[k])) for k in LABELS}, ["gpt-fixture-a", "gpt-fixture-b"], admission=admission)
+            if sys.argv[1:] == ['client', 'backoff']:
+                from admission_wire import check
+                await check(call, admission, PUBLIC, attempts)
+                return
             if sys.argv[1:] == ['client', 'web_search']:
                 from web_search import check
                 await check(app, keys, PUBLIC, bodies)

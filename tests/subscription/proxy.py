@@ -10,6 +10,8 @@ import os
 import socket
 import sys
 import threading
+from types import SimpleNamespace
+from uuid import uuid4
 
 MODE = sys.argv[1]
 targets = []
@@ -39,6 +41,7 @@ os.environ["GATEWAY_MASTER_KEY"] = "sk-fixture-master"
 if MODE == "set":
     os.environ["SUBSCRIPTION_HTTPS_PROXY"] = ADDR  # bare host:port -> http://
 elif MODE == "socks":
+    sys.modules["socksio"] = None  # exercise optional dependency failure even when installed
     os.environ["SUBSCRIPTION_HTTPS_PROXY"] = "socks5h://" + ADDR
 
 log = io.StringIO()
@@ -53,7 +56,7 @@ from litellm.llms.custom_httpx import http_handler  # noqa: E402
 
 original = native._get_httpx_client
 from manage import auth, subscription_login, subscription_pgstore as pg  # noqa: E402
-from manage.subscription_owner import CredentialLease, credential  # noqa: E402
+from manage.subscription_owner import CredentialLease, credential, permit  # noqa: E402
 from manage.subscription_store import AccessSnapshot  # noqa: E402
 from manage.subscription_transport import OwnerHTTP  # noqa: E402
 
@@ -81,6 +84,7 @@ def refresh():
 
 
 async def infer():
+    grant_token = permit.set(SimpleNamespace(request_id=str(uuid4())))
     token = credential.set(CredentialLease(AccessSnapshot("fixture-access", "acct-fixture")))
     try:
         await OwnerHTTP().post("https://chatgpt.com/backend-api/codex/responses", headers={}, timeout=5,
@@ -89,6 +93,7 @@ async def infer():
         return
     finally:
         credential.reset(token)
+        permit.reset(grant_token)
     raise AssertionError("inference unexpectedly succeeded")
 
 

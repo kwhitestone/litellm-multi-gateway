@@ -1,5 +1,7 @@
 """Private Responses transport. Only sanitized failures reach the native iterator."""
 import asyncio
+from email.utils import parsedate_to_datetime
+import math
 import json
 import re
 import time
@@ -26,10 +28,19 @@ REQUEST_ID = re.compile(r"(?:req[-_])?(?:[A-Fa-f0-9]{32}|[A-Fa-f0-9]{8}(?:-[A-Fa
 def retry_seconds(value):
     if type(value) is int:
         return value if 0 <= value <= 86400 else None
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,5}", value):
+    if not isinstance(value, str) or not value.isascii() or len(value) > 64:
         return None
-    value = int(value)
-    return value if value <= 86400 else None
+    if re.fullmatch(r"[0-9]{1,5}", value):
+        delay = int(value)
+    else:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                return None
+            delay = max(0, math.ceil(date.timestamp() - time.time()))
+        except (ValueError, TypeError, OverflowError, OSError):
+            return None
+    return delay if delay <= 86400 else None
 
 
 def safe_error(raw, previous=None):
@@ -41,10 +52,45 @@ def safe_error(raw, previous=None):
         if isinstance(value, str) and value in allowed and (value != "server_error" or field not in error):
             error[field] = value
     headers = raw.get("headers")
-    delay = retry_seconds(headers.get("retry-after")) if isinstance(headers, dict) else None
-    if delay is not None:
-        error["headers"] = {"retry-after": str(delay)}
+    if isinstance(headers, dict):
+        delays = [retry_seconds(v) for k,v in headers.items() if isinstance(k, str) and k.lower() == "retry-after"]
+        delays.append(retry_seconds(error.get("headers", {}).get("retry-after")))
+        valid = [v for v in delays if v is not None]
+        if valid:
+            error["headers"] = {"retry-after": str(max(valid))}
     return error
+
+
+def retry_delay(error, headers):
+    values = (retry_seconds(error.get("headers", {}).get("retry-after")), retry_seconds(headers.get("retry-after")))
+    return max((v for v in values if v is not None), default=None)
+
+
+async def observe_overload(grant, raw, headers):
+    if not isinstance(raw, dict) or raw.get("code") != "server_is_overloaded":
+        return
+    if grant.admission is not None:
+        fields = safe_error(raw)
+        delay = retry_delay(fields, headers)
+        await grant.admission.overload(delay, raw.get("scope") == "account")
+
+
+async def http_failure(response):
+    # Only identity-encoded, bounded JSON error envelopes can affect shared state.
+    if response.status_code not in (429, 503) or response.headers.get("content-encoding", "identity") != "identity":
+        return {}
+    body = bytearray()
+    try:
+        async with asyncio.timeout(1):
+            async for part in response.aiter_bytes(chunk_size=4096):
+                if len(body) + len(part) > 16384:
+                    return {}
+                body.extend(part)
+        data = json.loads(body)
+        error = data.get("error") if isinstance(data, dict) else None
+        return error if isinstance(error, dict) else {}
+    except (ValueError, RecursionError, httpx.HTTPError, TimeoutError):
+        return {}
 
 
 def failed_usage(raw):
@@ -76,11 +122,12 @@ class OwnerStream(httpx.AsyncByteStream):
 
     def failure_frame(self, error, usage=None):
         error = dict(error, message=LOCAL_MESSAGES.get(error["code"], ERROR["message"]))
-        delay = retry_seconds(self.upstream.headers.get("retry-after"))
-        if delay is not None and "headers" not in error:
+        delay = retry_delay(error, self.upstream.headers)
+        if delay is not None:
             error["headers"] = {"retry-after": str(delay)}
         if "headers" in error:
             error["message"] += " Retry after " + error["headers"]["retry-after"] + " seconds."
+        error.update(origin=self.grant.origin, request_id=self.grant.request_id)
         self.grant.error = error
         response = dict(id=self.response_id, object="response", created_at=self.created_at,
                         model=self.grant.model, status="failed", error=error, output=[])
@@ -110,7 +157,9 @@ class OwnerStream(httpx.AsyncByteStream):
                     if kind is not None or event.event != "error":
                         raise ValueError
                 if kind == "error" or event.event == "error":
-                    error = safe_error(frame.get("error", frame), error)
+                    raw = frame.get("error", frame)
+                    await observe_overload(self.grant, raw, self.upstream.headers)
+                    error = safe_error(raw, error)
                     deadline = deadline or asyncio.get_running_loop().time() + 1
                     continue
                 if kind == "response.cancelled":
@@ -120,6 +169,7 @@ class OwnerStream(httpx.AsyncByteStream):
                     response = frame.get("response")
                     if not isinstance(response, dict) or response.get("status") != "failed":
                         raise ValueError
+                    await observe_overload(self.grant, response.get("error"), self.upstream.headers)
                     error = safe_error(response.get("error"), error)
                     usage = failed_usage(response.get("usage"))
                     break
@@ -167,23 +217,36 @@ class OwnerHTTP(AsyncHTTPHandler):
 
         grant = permit.get()
         auth = ScopedAuth()
-        wire_headers = {**headers, "Authorization": "Bearer " + auth.get_access_token(),
+        wire_headers = {**headers, "Accept-Encoding": "identity", "Authorization": "Bearer " + auth.get_access_token(),
                         "ChatGPT-Account-Id": auth.get_account_id(), "X-Client-Request-Id": grant.request_id}
         request = self.client.build_request("POST", url, headers=wire_headers, timeout=timeout, json=json)
+        grant.origin = "upstream"
         try:
             response = await self.client.send(request, stream=True, follow_redirects=False)
         except Exception:
-            grant.error = dict(ERROR, code="upstream_connect_error")
+            grant.origin = "local"
+            grant.http_status = 502
+            grant.error = dict(ERROR, code="upstream_connect_error", type="service_unavailable_error")
             raise httpx.ConnectError("subscription upstream unavailable") from None
         upstream_id = response.headers.get("x-request-id", "")
         if REQUEST_ID.fullmatch(upstream_id):
             grant.upstream_id = upstream_id
         safe_request = httpx.Request("POST", url)
         if not response.is_success:
-            await response.aclose()
+            try:
+                raw = await http_failure(response)
+                await observe_overload(grant, raw, response.headers)
+            finally:
+                await response.aclose()
             code = {429: "rate_limit_exceeded"}.get(response.status_code, "server_error")
-            grant.error = safe_error({"code": code, "headers": {"retry-after": response.headers.get("retry-after")}})
-            grant.http_status = response.status_code
+            error_type = {429: "rate_limit_error", 503: "service_unavailable_error"}.get(response.status_code, "server_error")
+            grant.error = safe_error({"code": code, "type": error_type,
+                                      "headers": {"retry-after": response.headers.get("retry-after")}})
+            grant.error = safe_error(raw, grant.error)
+            delay = retry_delay(grant.error, response.headers)
+            if delay is not None:
+                grant.error["headers"] = {"retry-after": str(delay)}
+            grant.http_status = response.status_code if response.status_code in (429, 503) else 502
             safe = httpx.Response(response.status_code, request=safe_request, json={"error": grant.error})
             safe.raise_for_status()
         grant.stream = OwnerStream(response, grant)
