@@ -63,6 +63,25 @@ async def check(app, keys, model, bodies, attempts):
     assert PRIVATE not in noisy.text
     print("CHECK upstream_400_detail_guardrails", flush=True)
 
+    # 4c. An error envelope carrying a detail is filtered by the same whitelist:
+    #     a 429 keeps its pinned code with no detail; 4xx keeps the status but
+    #     drops oversized or structured detail values.
+    rate = await app.post("/v1/responses", headers={"Authorization": "Bearer " + key},
+                          json={"model": model, "input": "rate_envelope_detail", "stream": True})
+    assert rate.status_code == 429, rate.status_code
+    rate_payload = rate.json()["error"]
+    assert rate_payload["code"] == "rate_limit_exceeded" and "detail" not in rate_payload
+    assert PRIVATE not in rate.text
+    envelope_noisy = await app.post("/v1/responses", headers={"Authorization": "Bearer " + key},
+                                    json={"model": model, "input": "envelope_noisy_detail", "stream": True})
+    assert envelope_noisy.status_code == 400 and "detail" not in envelope_noisy.json()["error"]
+    assert PRIVATE not in envelope_noisy.text
+    envelope_struct = await app.post("/v1/responses", headers={"Authorization": "Bearer " + key},
+                                     json={"model": model, "input": "envelope_structured_detail", "stream": True})
+    assert envelope_struct.status_code == 400 and "detail" not in envelope_struct.json()["error"]
+    assert PRIVATE not in envelope_struct.text
+    print("CHECK upstream_envelope_detail_guardrails", flush=True)
+
     # 4b. A 422-shaped client error keeps its status too.
     unprocessable = await app.post("/v1/responses", headers={"Authorization": "Bearer " + key},
                                    json={"model": model, "input": "unprocessable_http", "stream": True})

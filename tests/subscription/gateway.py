@@ -142,6 +142,7 @@ async def main():
     bodies = []
     expected_access = "fixture-access-" + secrets.token_hex(8)
     fixture_refresh = "fixture-refresh-" + secrets.token_hex(8)
+    PRIVATE = "private-fixture-diagnostic"
 
     async def wire(self, request, **kwargs):
         if request.url.host == "chatgpt.com":
@@ -185,6 +186,18 @@ async def main():
                     return httpx.Response(400, json={"detail": "x" * 300 + "private-fixture-diagnostic"})
                 if mode == "unprocessable_http":
                     return httpx.Response(422, json={"detail": "Instruction list too long"})
+                if mode == "rate_envelope_detail":
+                    return httpx.Response(429, json={"error": {
+                        "code": "rate_limit_exceeded", "type": "rate_limit_error",
+                        "detail": PRIVATE + " envelope"}})
+                if mode == "envelope_noisy_detail":
+                    return httpx.Response(400, json={"error": {
+                        "code": "invalid_request_error", "type": "invalid_request_error",
+                        "detail": "x" * 300 + PRIVATE}})
+                if mode == "envelope_structured_detail":
+                    return httpx.Response(400, json={"error": {
+                        "code": "invalid_request_error", "type": "invalid_request_error",
+                        "detail": [{"msg": PRIVATE, "loc": ["input"]}]}})
                 if mode in ("server_error_http", "bad_gateway_http"):
                     return httpx.Response(500 if mode == "server_error_http" else 502,
                                           json={"error": {"message": "private-fixture-diagnostic", "type": "server_error"}})

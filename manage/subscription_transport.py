@@ -268,10 +268,14 @@ class OwnerHTTP(AsyncHTTPHandler):
             grant.error = safe_error({"code": code, "type": error_type,
                                       "headers": {"retry-after": response.headers.get("retry-after")}})
             grant.error = safe_error(raw, grant.error)
-            # http_failure never produces a detail for 429/503, so the pinned rate
-            # and overload semantics cannot be overridden by a client-error body.
-            if isinstance(raw, dict) and "detail" in raw and 400 <= response.status_code < 500:
-                grant.error["detail"] = raw["detail"]
+            # The merge accepts only the same validated detail http_failure would
+            # return: a printable string under the DETAIL cap, and only on client
+            # errors other than 429, so the pinned rate and overload semantics
+            # cannot be overridden by any client-error body.
+            detail = raw.get("detail") if isinstance(raw, dict) else None
+            if (isinstance(detail, str) and DETAIL.fullmatch(detail)
+                    and 400 <= response.status_code < 500 and response.status_code != 429):
+                grant.error["detail"] = detail
             delay = retry_delay(grant.error, response.headers)
             if delay is not None:
                 grant.error["headers"] = {"retry-after": str(delay)}
