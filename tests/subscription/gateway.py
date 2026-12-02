@@ -198,6 +198,19 @@ async def main():
                     return httpx.Response(400, json={"error": {
                         "code": "invalid_request_error", "type": "invalid_request_error",
                         "detail": [{"msg": PRIVATE, "loc": ["input"]}]}})
+                if mode == "rate_envelope_client_code":
+                    return httpx.Response(429, json={"error": {
+                        "code": "invalid_request_error", "type": "invalid_request_error",
+                        "message": PRIVATE + " mislabeled"}})
+                if mode == "busy_envelope_client_code":
+                    return httpx.Response(503, json={"error": {
+                        "code": "invalid_request_error", "type": "invalid_request_error"}})
+                if mode == "client_envelope_rate_code":
+                    return httpx.Response(400, json={"error": {
+                        "code": "rate_limit_exceeded", "type": "rate_limit_error"}})
+                if mode == "client_envelope_overload_gate":
+                    return httpx.Response(400, headers={"Retry-After": "86400"}, json={"error": {
+                        "code": "server_is_overloaded", "scope": "account"}})
                 if mode in ("server_error_http", "bad_gateway_http"):
                     return httpx.Response(500 if mode == "server_error_http" else 502,
                                           json={"error": {"message": "private-fixture-diagnostic", "type": "server_error"}})

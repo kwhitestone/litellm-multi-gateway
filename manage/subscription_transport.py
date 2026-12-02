@@ -23,9 +23,15 @@ LOCAL_MESSAGES = {
     "upstream_decode_error": "The gateway received an invalid subscription stream event.",
     "server_is_overloaded": "The subscription upstream is at capacity.",
 }
+# invalid_request_error is a client-error code: pinned statuses (429/503) never
+# take it from a body, so their rate/overload semantics cannot be overridden.
 CODES = {"server_is_overloaded", "rate_limit_exceeded", "server_error", "context_length_exceeded",
          "invalid_request_error"}
 TYPES = {"service_unavailable_error", "rate_limit_error", "server_error", "invalid_request_error"}
+# Statuses whose bodies may carry client-error identity fields back to the client.
+def CLIENT_ERROR(status):
+    """A client error whose body may surface whitelisted fields (429 is pinned)."""
+    return 400 <= status < 500 and status != 429
 REQUEST_ID = re.compile(r"(?:req[-_])?(?:[A-Fa-f0-9]{32}|[A-Fa-f0-9]{8}(?:-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12})")
 # FastAPI-style upstream detail ("Input must be a list") is safe to surface on a
 # client error; everything else in the body stays private.
@@ -50,13 +56,23 @@ def retry_seconds(value):
     return delay if delay <= 86400 else None
 
 
-def safe_error(raw, previous=None):
+def safe_error(raw, previous=None, client_error=None):
     error = dict(previous or ERROR)
     if not isinstance(raw, dict):
         return error
     for field, allowed in (("code", CODES), ("type", TYPES)):
         value = raw.get(field)
-        if isinstance(value, str) and value in allowed and (value != "server_error" or field not in error):
+        if not isinstance(value, str) or value not in allowed:
+            continue
+        # Codes do not cross status classes: the client-error identity is for
+        # 4xx bodies, rate/overload identities for pinned statuses and streams.
+        if client_error:
+            if (field == "code" and value in ("rate_limit_exceeded", "server_is_overloaded")
+                    ) or (field == "type" and value in ("rate_limit_error", "service_unavailable_error")):
+                continue
+        elif value == "invalid_request_error":
+            continue
+        if value != "server_error" or field not in error:
             error[field] = value
     headers = raw.get("headers")
     if isinstance(headers, dict):
@@ -74,6 +90,12 @@ def retry_delay(error, headers):
 
 
 async def observe_overload(grant, raw, headers):
+    # Overload gates open on real overload signals only: a 429/503 body, or an
+    # in-band failure frame after a 200 start. Client-error bodies cannot
+    # open shared cooldowns.
+    status = getattr(grant, "http_status", None)
+    if status is not None and status not in (429, 502, 503):
+        return
     if not isinstance(raw, dict) or raw.get("code") != "server_is_overloaded":
         return
     if grant.admission is not None:
@@ -86,7 +108,7 @@ async def http_failure(response):
     # Only identity-encoded, bounded JSON error envelopes can affect shared state
     # or be surfaced to the client. Anything but 429/503 and other 4xx stays unread.
     status = response.status_code
-    if status not in (429, 503) and not 400 <= status < 500:
+    if status not in (429, 503) and not CLIENT_ERROR(status):
         return {}
     if response.headers.get("content-encoding", "identity") != "identity":
         return {}
@@ -105,8 +127,7 @@ async def http_failure(response):
         # FastAPI-style validation errors carry "detail" instead of "error".
         # Only client errors other than 429, which keeps its pinned semantics.
         detail = data.get("detail")
-        if (400 <= status < 500 and status != 429
-                and isinstance(detail, str) and DETAIL.fullmatch(detail)):
+        if CLIENT_ERROR(status) and isinstance(detail, str) and DETAIL.fullmatch(detail):
             return {"code": "invalid_request_error", "type": "invalid_request_error", "detail": detail}
         return {}
     except (ValueError, RecursionError, httpx.HTTPError, TimeoutError):
@@ -257,6 +278,12 @@ class OwnerHTTP(AsyncHTTPHandler):
             grant.upstream_id = upstream_id
         safe_request = httpx.Request("POST", url)
         if not response.is_success:
+            # Client errors (except 429, which keeps its own semantics) keep their
+            # status so callers can see real 4xx; 5xx stays sanitized to 502. Set
+            # before the body read so shared-state gates see the real status.
+            grant.http_status = response.status_code if (
+                response.status_code in (429, 503) or CLIENT_ERROR(response.status_code)
+            ) else 502
             try:
                 raw = await http_failure(response)
                 await observe_overload(grant, raw, response.headers)
@@ -267,23 +294,17 @@ class OwnerHTTP(AsyncHTTPHandler):
                           400: "invalid_request_error"}.get(response.status_code, "server_error")
             grant.error = safe_error({"code": code, "type": error_type,
                                       "headers": {"retry-after": response.headers.get("retry-after")}})
-            grant.error = safe_error(raw, grant.error)
+            grant.error = safe_error(raw, grant.error, client_error=CLIENT_ERROR(response.status_code))
             # The merge accepts only the same validated detail http_failure would
             # return: a printable string under the DETAIL cap, and only on client
             # errors other than 429, so the pinned rate and overload semantics
             # cannot be overridden by any client-error body.
             detail = raw.get("detail") if isinstance(raw, dict) else None
-            if (isinstance(detail, str) and DETAIL.fullmatch(detail)
-                    and 400 <= response.status_code < 500 and response.status_code != 429):
+            if isinstance(detail, str) and DETAIL.fullmatch(detail) and CLIENT_ERROR(response.status_code):
                 grant.error["detail"] = detail
             delay = retry_delay(grant.error, response.headers)
             if delay is not None:
                 grant.error["headers"] = {"retry-after": str(delay)}
-            # Client errors (except 429, which keeps its own semantics) keep their
-            # status so callers can see real 4xx; 5xx stays sanitized to 502.
-            grant.http_status = response.status_code if (
-                response.status_code in (429, 503) or 400 <= response.status_code < 500
-            ) else 502
             safe = httpx.Response(response.status_code, request=safe_request, json={"error": grant.error})
             safe.raise_for_status()
         grant.stream = OwnerStream(response, grant)

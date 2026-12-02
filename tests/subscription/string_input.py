@@ -82,6 +82,36 @@ async def check(app, keys, model, bodies, attempts):
     assert PRIVATE not in envelope_struct.text
     print("CHECK upstream_envelope_detail_guardrails", flush=True)
 
+    # 4d. Error identities never cross status classes: a 429/503 body cannot
+    #     relabel the pinned rate/overload code, and a 4xx body cannot borrow
+    #     the rate/overload identity or open the shared overload gate.
+    mislabeled = await app.post("/v1/responses", headers={"Authorization": "Bearer " + key},
+                                json={"model": model, "input": "rate_envelope_client_code", "stream": True})
+    assert mislabeled.status_code == 429, mislabeled.status_code
+    assert mislabeled.json()["error"]["code"] == "rate_limit_exceeded"
+    assert mislabeled.json()["error"]["type"] == "rate_limit_error"
+    mislabeled_busy = await app.post("/v1/responses", headers={"Authorization": "Bearer " + key},
+                                     json={"model": model, "input": "busy_envelope_client_code", "stream": True})
+    assert mislabeled_busy.status_code == 503, mislabeled_busy.status_code
+    busy_payload = mislabeled_busy.json()["error"]
+    # The overload code is only granted to a 503 whose body actually carries it.
+    assert busy_payload["code"] == "server_error", busy_payload
+    assert busy_payload["type"] == "service_unavailable_error"
+    assert PRIVATE not in mislabeled_busy.text
+    borrowed = await app.post("/v1/responses", headers={"Authorization": "Bearer " + key},
+                              json={"model": model, "input": "client_envelope_rate_code", "stream": True})
+    assert borrowed.status_code == 400, borrowed.status_code
+    assert borrowed.json()["error"]["code"] == "server_error"
+    assert borrowed.json()["error"].get("type") is None
+    gate = await app.post("/v1/responses", headers={"Authorization": "Bearer " + key},
+                          json={"model": model, "input": "client_envelope_overload_gate", "stream": True})
+    assert gate.status_code == 400, gate.status_code
+    assert gate.json()["error"]["code"] == "server_error", gate.json()["error"]
+    probe = await app.post("/v1/responses", headers={"Authorization": "Bearer " + key},
+                           json={"model": model, "input": "hello", "stream": True})
+    assert probe.status_code == 200, (probe.status_code, probe.text[:200])
+    print("CHECK upstream_error_identity_classes", flush=True)
+
     # 4b. A 422-shaped client error keeps its status too.
     unprocessable = await app.post("/v1/responses", headers={"Authorization": "Bearer " + key},
                                    json={"model": model, "input": "unprocessable_http", "stream": True})
