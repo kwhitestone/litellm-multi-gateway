@@ -94,7 +94,7 @@ class SubscriptionTrace:
             if grant and message["type"] == "http.response.start":
                 headers = [(k, v) for k, v in message["headers"] if k.lower() != b"x-request-id"]
                 headers.append((b"x-request-id", grant.request_id.encode()))
-                if message["status"] >= 400 and grant.http_status in (429, 502, 503) and grant.error:
+                if message["status"] >= 400 and mappable(grant.http_status) and grant.error:
                     error_body = json.dumps({"error": {**grant.error, "origin": grant.origin,
                                                        "request_id": grant.request_id}}).encode()
                     headers = [(k,v) for k,v in headers if k.lower() not in
@@ -415,6 +415,13 @@ def chat_messages(data):
 
 
 TERMINALS = {"response.completed", "response.incomplete", "response.failed"}
+# Statuses whose error envelope SubscriptionTrace may rewrite downstream.
+MAPPED_STATUS = (429, 502, 503)
+
+
+def mappable(status):
+    """True when the gateway's sanitized error may replace the upstream response body."""
+    return status is not None and (status in MAPPED_STATUS or 400 <= status < 500)
 
 
 class StreamAudit:
@@ -598,7 +605,7 @@ class OwnerRouter(litellm.Router):
                     if event.type in TERMINALS:
                         return event.response
             except Exception:  # noqa: BLE001 - upstream errors can include credential material
-                if grant.http_status in (429, 502, 503) and grant.error:
+                if mappable(grant.http_status) and grant.error:
                     raise HTTPException(grant.http_status, grant.error["code"]) from None
                 raise HTTPException(502, "subscription upstream failed") from None
             finally:
@@ -662,6 +669,12 @@ def install(app, store, approved=None, verified_models=None, *, policy=None, adm
     native_transform = responses.ChatGPTResponsesAPIConfig.transform_responses_api_request
 
     def transform(self, model, input, response_api_optional_request_params, litellm_params, headers):
+        # The Responses spec allows a plain string input; the subscription upstream
+        # now requires the equivalent single user message item. Normalize only the
+        # string form — lists (multimodal, tool outputs, reasoning) pass untouched.
+        if isinstance(input, str):
+            input = [{"type": "message", "role": "user",
+                      "content": [{"type": "input_text", "text": input}]}]
         body = native_transform(
             self, model, input, response_api_optional_request_params, litellm_params, headers
         )
@@ -834,7 +847,7 @@ def install(app, store, approved=None, verified_models=None, *, policy=None, adm
                     logger, _ = litellm.utils.function_setup(original_function=route_type,
                         rules_obj=litellm.utils.Rules(), start_time=start_time, **data)
                     data["litellm_logging_obj"] = logger
-                    if grant.error and grant.http_status in (429, 502, 503):
+                    if grant.error and mappable(grant.http_status):
                         exc = HTTPException(grant.http_status, grant.error["code"])
                         exc.code = grant.error["code"]
                         raise exc from None

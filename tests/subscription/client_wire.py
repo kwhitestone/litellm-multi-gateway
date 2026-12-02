@@ -46,8 +46,17 @@ class Body(httpx.AsyncByteStream):
                 yield frame
             return
         items = self.request["input"]
+
+        def text_of(content):
+            if isinstance(content, str):
+                return content
+            if (isinstance(content, list) and len(content) == 1
+                    and isinstance(content[0], dict) and content[0].get("type") == "input_text"):
+                return content[0].get("text", "")
+            return ""
+
         mode = (
-            next((i.get("content") for i in items if i.get("role") == "user"), "")
+            next((text_of(i.get("content")) for i in items if i.get("role") == "user"), "")
             if isinstance(items, list)
             else items
         )

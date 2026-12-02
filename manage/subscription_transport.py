@@ -23,9 +23,13 @@ LOCAL_MESSAGES = {
     "upstream_decode_error": "The gateway received an invalid subscription stream event.",
     "server_is_overloaded": "The subscription upstream is at capacity.",
 }
-CODES = {"server_is_overloaded", "rate_limit_exceeded", "server_error", "context_length_exceeded"}
+CODES = {"server_is_overloaded", "rate_limit_exceeded", "server_error", "context_length_exceeded",
+         "invalid_request_error"}
 TYPES = {"service_unavailable_error", "rate_limit_error", "server_error", "invalid_request_error"}
 REQUEST_ID = re.compile(r"(?:req[-_])?(?:[A-Fa-f0-9]{32}|[A-Fa-f0-9]{8}(?:-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12})")
+# FastAPI-style upstream detail ("Input must be a list") is safe to surface on a
+# client error; everything else in the body stays private.
+DETAIL = re.compile(r"[^\x00-\x1f\x7f]{1,256}")
 
 
 def retry_seconds(value):
@@ -79,8 +83,15 @@ async def observe_overload(grant, raw, headers):
 
 
 async def http_failure(response):
-    # Only identity-encoded, bounded JSON error envelopes can affect shared state.
-    if response.status_code not in (429, 503) or response.headers.get("content-encoding", "identity") != "identity":
+    # Only identity-encoded, bounded JSON error envelopes can affect shared state
+    # or be surfaced to the client.
+    if response.status_code in (429, 503):
+        scope = (429, 503)
+    elif 400 <= response.status_code < 500:
+        scope = (response.status_code,)
+    else:
+        return {}
+    if response.status_code not in scope or response.headers.get("content-encoding", "identity") != "identity":
         return {}
     body = bytearray()
     try:
@@ -90,8 +101,15 @@ async def http_failure(response):
                     return {}
                 body.extend(part)
         data = json.loads(body)
-        error = data.get("error") if isinstance(data, dict) else None
-        return error if isinstance(error, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        if isinstance(data.get("error"), dict):
+            return data["error"]
+        # FastAPI-style validation errors carry "detail" instead of "error".
+        detail = data.get("detail")
+        if response.status_code < 500 and isinstance(detail, str) and DETAIL.fullmatch(detail):
+            return {"code": "invalid_request_error", "type": "invalid_request_error", "detail": detail}
+        return {}
     except (ValueError, RecursionError, httpx.HTTPError, TimeoutError):
         return {}
 
@@ -245,15 +263,22 @@ class OwnerHTTP(AsyncHTTPHandler):
                 await observe_overload(grant, raw, response.headers)
             finally:
                 await response.aclose()
-            code = {429: "rate_limit_exceeded"}.get(response.status_code, "server_error")
-            error_type = {429: "rate_limit_error", 503: "service_unavailable_error"}.get(response.status_code, "server_error")
+            code = {429: "rate_limit_exceeded", 400: "invalid_request_error"}.get(response.status_code, "server_error")
+            error_type = {429: "rate_limit_error", 503: "service_unavailable_error",
+                          400: "invalid_request_error"}.get(response.status_code, "server_error")
             grant.error = safe_error({"code": code, "type": error_type,
                                       "headers": {"retry-after": response.headers.get("retry-after")}})
             grant.error = safe_error(raw, grant.error)
+            if isinstance(raw, dict) and "detail" in raw and 400 <= response.status_code < 500:
+                grant.error["detail"] = raw["detail"]
             delay = retry_delay(grant.error, response.headers)
             if delay is not None:
                 grant.error["headers"] = {"retry-after": str(delay)}
-            grant.http_status = response.status_code if response.status_code in (429, 503) else 502
+            # Client errors (except 429, which keeps its own semantics) keep their
+            # status so callers can see real 4xx; 5xx stays sanitized to 502.
+            grant.http_status = response.status_code if (
+                response.status_code in (429, 503) or 400 <= response.status_code < 500
+            ) else 502
             safe = httpx.Response(response.status_code, request=safe_request, json={"error": grant.error})
             safe.raise_for_status()
         grant.stream = OwnerStream(response, grant)

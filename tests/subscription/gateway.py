@@ -161,14 +161,41 @@ async def main():
             if client_suite:
                 from client_wire import Body
                 data = json.loads(request.content)
-                if data["input"] == "overload_http":
+
+                def wire_input_text(body):
+                    items = body.get("input")
+                    if isinstance(items, str):
+                        return items
+                    if isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict):
+                        content = items[0].get("content")
+                        if (items[0].get("type") == "message" and items[0].get("role") == "user"
+                                and isinstance(content, list) and len(content) == 1
+                                and isinstance(content[0], dict) and content[0].get("type") == "input_text"
+                                and isinstance(content[0].get("text"), str)):
+                            return content[0]["text"]
+                    return None
+
+                mode = wire_input_text(data)
+                if mode == "bad_request_http":
+                    return httpx.Response(400, headers={"x-request-id": "req-0123456789abcdef0123456789abcdef"},
+                                          json={"detail": "Input must be a list", "private-fixture-diagnostic": "leak"})
+                if mode == "bad_request_text":
+                    return httpx.Response(400, text="Not Found: private-fixture-diagnostic")
+                if mode == "bad_request_noisy":
+                    return httpx.Response(400, json={"detail": "x" * 300 + "private-fixture-diagnostic"})
+                if mode == "unprocessable_http":
+                    return httpx.Response(422, json={"detail": "Instruction list too long"})
+                if mode in ("server_error_http", "bad_gateway_http"):
+                    return httpx.Response(500 if mode == "server_error_http" else 502,
+                                          json={"error": {"message": "private-fixture-diagnostic", "type": "server_error"}})
+                if mode == "overload_http":
                     assert request.headers["accept-encoding"] == "identity"
                     return httpx.Response(503, headers={"Retry-After":"2"}, json={"error":{
                         "code":"server_is_overloaded", "type":"service_unavailable_error",
                         "headers":{"retry-after":"1"}, "message":"private-fixture-diagnostic"}})
-                if data["input"] in ("rate_http", "rate_http_missing", "rate_http_invalid", "busy_http"):
-                    headers = {"rate_http": {"Retry-After": "12"}, "rate_http_invalid": {"Retry-After": "-1"}}.get(data["input"], {})
-                    return httpx.Response(503 if data["input"] == "busy_http" else 429,
+                if mode in ("rate_http", "rate_http_missing", "rate_http_invalid", "busy_http"):
+                    headers = {"rate_http": {"Retry-After": "12"}, "rate_http_invalid": {"Retry-After": "-1"}}.get(mode, {})
+                    return httpx.Response(503 if mode == "busy_http" else 429,
                                           headers=headers, text="private-fixture-diagnostic")
                 body = Body(data, credential.get())
                 bodies.append(body)
@@ -319,6 +346,10 @@ async def main():
             if sys.argv[1:] == ['client', 'realtime']:
                 from realtime_wire import check
                 await check(call, app, keys, PUBLIC, attempts, bodies)
+                return
+            if sys.argv[1:] == ['client', 'string_input']:
+                from string_input import check
+                await check(app, keys, PUBLIC, bodies, attempts)
                 return
             if sys.argv[1:] == ['client', 'web_search']:
                 from web_search import check
