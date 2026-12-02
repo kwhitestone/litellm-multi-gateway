@@ -303,6 +303,9 @@ def realtime_projection():
         # No pod ever published: unknown, not a zero-guess.
         return dict(status="unavailable", updated_at=None, error="暂无上报源",
                     max_age_seconds=REALTIME_TTL + STALE_GRACE, **data)
+    if data is not None and data.get("stale_pods") and not data.get("fresh"):
+        # Every reporting pod is silent: the read succeeded but the data is not live.
+        error = error or "全部上报源失联"
     return dict(
         status=("stale" if error else "fresh") if data is not None else "unavailable",
         updated_at=_realtime_state["updated_at"],

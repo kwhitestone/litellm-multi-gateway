@@ -144,6 +144,7 @@ class SubscriptionTrace:
 
 def _record_sample(grant, receipt):
     """Best-effort realtime sample; identical classification to the terminal receipt."""
+    registry = None
     try:
         from . import subscription_metrics as metrics
         registry = metrics.current()
@@ -161,9 +162,14 @@ def _record_sample(grant, receipt):
             wait_ms=wait, first_event_ms=mark(grant.first_event_at),
             first_content_ms=mark(grant.first_content_at),
             duration_ms=receipt["duration_ms"], ended_at=time.time()))
-        registry.ticket_close(grant.request_id)
     except Exception:  # noqa: BLE001 - monitoring must never break inference
         logging.getLogger("uvicorn.error").error("subscription_metrics_sample_failed")
+    finally:
+        if registry is not None:
+            try:
+                registry.ticket_close(grant.request_id)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 @dataclass

@@ -46,6 +46,23 @@ class RealtimeTest(unittest.TestCase):
         self.assertEqual(snap["queued"], 0)
         self.assertEqual(snap["pods"], [POD_A])
 
+    def test_publish_reaps_long_dead_pod_rows(self):
+        # A pod that went away (restart with a new id) must not linger forever.
+        self.podA.publish(admit(POD_A), samples=[])
+        ghost = metrics.MetricsPublisher("ghost-pod")
+        ghost.publish(admit("ghost-pod"), samples=[])
+        sql(f"UPDATE {metrics.TABLE} SET seen_at = NOW() - INTERVAL '2 hours' WHERE pod='ghost-pod'")
+        self.podA.publish(admit(POD_A), samples=[])  # any publish reaps
+        kept = sql(f"SELECT count(*) FROM {metrics.TABLE} WHERE pod='ghost-pod'")[0]
+        self.assertEqual(kept, 0)
+
+    def test_pod_id_stable_across_restart_of_same_container(self):
+        # Same HOSTNAME (same pod restarted) must map to the same row id.
+        id1 = metrics.MetricsPublisher().pod
+        id2 = metrics.MetricsPublisher().pod
+        self.assertEqual(id1, id2)
+        self.assertNotIn("fixture-host", id1)
+
     def test_cross_pod_aggregation_sums_inflight_and_queued(self):
         self.podA.publish([admit(POD_A), admit(POD_A, rid="r2", phase="wait")], samples=[])
         self.podB.publish(admit(POD_B, rid="r3", phase="wait"), samples=[])

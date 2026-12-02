@@ -262,7 +262,7 @@ class RequestAdmission:
     def _metrics_gate(self, account):
         try:
             from . import subscription_metrics as metrics
-            delay = self.overloads.get(account, FALLBACK_DELAY)
+            delay = self.overloads.get(account) or FALLBACK_DELAY
             metrics.record_gate('*' if account else self.grant.model, time.time() + delay)
         except Exception:  # noqa: BLE001
             pass

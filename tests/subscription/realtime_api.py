@@ -65,6 +65,17 @@ def main():
     for marker in ("sk-fixture", "fixture-access", "Bearer"):
         assert marker not in text, marker
 
+    # Every reporting pod silent: read succeeds but status must not be "fresh".
+    import psycopg2 as _pg
+    with closing(_pg.connect(os.environ["DATABASE_URL"])) as _db:
+        with _db, _db.cursor() as _cur:
+            _cur.execute(f"UPDATE {metrics.TABLE} SET seen_at = NOW() - INTERVAL '90 seconds'")
+    _realtime_state.update(snapshot=None, at=0.0, error=None, updated_at=None)
+    silent = admin.get("/manage/api/subscription/realtime")
+    assert silent.status_code == 200
+    sb = silent.json()
+    assert sb["status"] == "stale" and sb["inflight"] is None and sb["error"], sb
+
     with patch.object(metrics, "snapshot", side_effect=OSError("db down")):
         # force a cache miss
         _realtime_state.update(snapshot=None, at=0.0, error=None, updated_at=None)

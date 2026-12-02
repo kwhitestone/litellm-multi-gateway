@@ -5,6 +5,7 @@ and the last terminal samples. Publishing is best-effort: a monitoring failure
 must never break inference. Only secret-free projections leave this module.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -26,10 +27,13 @@ _local = threading.local()
 
 
 def _pod_id():
-    """Stable per-process pod identifier (never a host, IP or account)."""
+    """Stable per-pod identifier: survives restarts of the same pod (container
+    hostname in Kubernetes), so a restart upserts its own row instead of
+    orphaning one. Hashed: never a host, IP, account or pod name."""
     ident = getattr(_local, "pod", None)
     if ident is None:
-        ident = _local.pod = os.urandom(8).hex()
+        seed = os.environ.get("HOSTNAME") or os.urandom(16)
+        ident = _local.pod = hashlib.sha256(seed.encode() if isinstance(seed, str) else seed).hexdigest()[:16]
     return ident
 
 
@@ -141,6 +145,8 @@ class MetricsPublisher:
                             if t.get("phase") == "run" and t.get("expires", 0) <= now)
         try:
             with closing(_connect(timeout=2)) as db, db, db.cursor() as cur:
+                # Reap rows from pods that went away (restarts mint new ids).
+                cur.execute(f"DELETE FROM {TABLE} WHERE seen_at < NOW() - INTERVAL '1 hour'")
                 cur.execute(
                     f"""INSERT INTO {TABLE} (pod, seen_at, inflight, queued, lease_expired_inflight, gates, samples)
                         VALUES (%s, NOW(), %s, %s, %s, %s, %s)
@@ -201,9 +207,6 @@ def snapshot(stale_after=STALE_AFTER):
 
 
 # --- per-pod live registry -------------------------------------------------
-
-CONTENT_KINDS = ("response.output_text.delta", "response.function_call_arguments.delta",
-                 "response.reasoning_summary_text.delta")
 
 _active = None          # LiveRegistry once install() ran; None = monitoring off
 
