@@ -28,20 +28,8 @@ from . import auth, subscription_pgstore as pgstore, subscription_proxy
 from .subscription_allowlist import AllowlistError
 from . import subscription_usage
 
-def same_origin(request: Request):
-    # SameSite=lax still admits sibling subdomains; browsers always send Sec-Fetch-Site.
-    site = request.headers.get("sec-fetch-site")
-    if site is not None and site not in ("same-origin", "none"):
-        raise HTTPException(403, "cross-site request refused")
-    origin = request.headers.get("origin")
-    scheme = request.headers.get("x-forwarded-proto", request.url.scheme).split(",")[0].strip()
-    expected_origin = f"{scheme}://{request.url.netloc}"
-    if origin is not None and (scheme not in ("http", "https") or origin != expected_origin):
-        raise HTTPException(403, "cross-origin request refused")
-
-
 subscription_proxy.install()  # login + refresh egress; no-op without SUBSCRIPTION_HTTPS_PROXY
-router = APIRouter(prefix="/manage", dependencies=[Depends(auth.require_session), Depends(same_origin)])
+router = APIRouter(prefix="/manage", dependencies=[Depends(auth.require_session), Depends(auth.same_origin)])
 NO_STORE = {"Cache-Control": "no-store"}
 _lock = threading.Lock()  # serializes start/renew within this pod; PG arbitrates across pods
 POLL_SECONDS = 5

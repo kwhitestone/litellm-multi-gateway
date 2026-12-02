@@ -30,39 +30,22 @@
   <div class="card">
     <div class="lock">🔐</div>
     <h1>网关管理登录</h1>
-    <p class="sub">输入管理密钥进入 Key 管理后台</p>
-    <form id="loginForm" onsubmit="return doLogin(event)">
-      <label for="mk">管理密钥（Master Key）</label>
-      <input id="mk" type="password" placeholder="GATEWAY_MASTER_KEY" autofocus>
-      <button id="btn" type="submit">登录</button>
+    <form method="post" action="/manage/login{% if legacy %}?method=key{% endif %}">
+      <input type="hidden" name="next" value="{{ destination }}">
+      {% if legacy %}
+      <label for="key">管理密钥（Master Key）</label>
+      <input id="key" name="key" type="password" autocomplete="off" required>
+      {% else %}
+      <p class="sub">使用与 LiteLLM UI 相同的管理员账号和密码</p>
+      <label for="username">管理员账号</label>
+      <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+      <label for="password">密码</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      {% endif %}
+      <button type="submit">登录</button>
     </form>
-    <div class="err" id="err"></div>
-    <p class="hint">登录态保持 12 小时，期间操作自动续期<br>登录有审计记录</p>
+    {% if error %}<p class="err" role="alert">{{ error }}</p>{% endif %}
+    <p class="hint"><a href="/manage/login?{% if not legacy %}method=key&amp;{% endif %}next={{ destination|urlencode }}">{% if legacy %}使用管理员账号登录{% else %}使用管理密钥登录{% endif %}</a></p>
   </div>
-  <script>
-    async function doLogin(e) {
-      e.preventDefault();
-      const mk = document.getElementById('mk').value;
-      const btn = document.getElementById('btn');
-      const err = document.getElementById('err');
-      if (!mk) { err.textContent = '请输入管理密钥'; return false; }
-      btn.disabled = true; btn.textContent = '验证中…'; err.textContent = '';
-      try {
-        const r = await fetch('/manage/api/login', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ key: mk })
-        });
-        if (r.ok) {
-          const next = new URLSearchParams(location.search).get('next') || '/manage/';
-          location.href = next;
-        } else {
-          const d = await r.json().catch(() => ({}));
-          err.textContent = d.detail || '密钥错误';
-          btn.disabled = false; btn.textContent = '登录';
-        }
-      } catch (ex) { err.textContent = '网络错误'; btn.disabled = false; btn.textContent = '登录'; }
-      return false;
-    }
-  </script>
 </body>
 </html>

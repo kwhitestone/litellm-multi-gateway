@@ -3,7 +3,7 @@ manage/routes.py — 自建管理页路由。
 
 挂在 LiteLLM 的 FastAPI app 上（/manage/*），给非技术用户一个友好界面：
   - GET  /manage/            主页：创建 key 表单 + key 列表 + 登录审计（需登录）
-  - GET  /manage/login       登录页（输 master key）
+  - GET  /manage/login       管理员登录表单
   - POST /manage/api/login   登录验证 → 签发 HttpOnly 会话 Cookie
   - POST /manage/logout      登出（清 Cookie + 审计）
   - POST /manage/api/new     创建 key（需登录）
@@ -13,17 +13,18 @@ manage/routes.py — 自建管理页路由。
   - GET  /manage/test       上游测试页：直连各后端 / 经网关对比，完整展示返回（需登录）
   - POST /manage/api/test   发一条测试消息到指定后端+模型（需登录）
 
-认证：会话 Cookie（HMAC 签名，滑动过期 12h），master key 只在登录时验一次，
-之后全程不出现在 URL/响应里。登录有审计（stdout + postgres）。
+认证：管理员账号密码及兼容密钥入口共用原管理会话（HMAC 签名，默认滑动过期 12h）。登录有审计（stdout + postgres）。
 
 后端→别名的映射逻辑直接 import 容器里的 gen_config.py，与 keys.sh 完全一致。
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl
 
 import httpx
 import yaml
@@ -161,44 +162,95 @@ def _with_headroom_flag(metadata: dict[str, Any], compress: bool) -> dict[str, A
 
 # ---------- 登录 / 登出 ----------
 
+_DESTINATIONS = {"/manage/", "/manage/subscription", "/manage/backends", "/manage/secrets", "/manage/test"}
+_LOGIN_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                  "Content-Security-Policy": "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}
+
+
+def _destination(value: str) -> str:
+    return value if value in _DESTINATIONS else "/manage/"
+
+
+def _login_form(request: Request, destination: str, error: str = "", status: int = 200):
+    return templates.TemplateResponse(request, "login.html", {
+        "destination": destination, "legacy": request.query_params.get("method") == "key", "error": error,
+    }, status_code=status, headers=_LOGIN_HEADERS)
+
+
 @router.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request):
-    """登录页。已登录则直接跳主页。"""
-    if not MASTER_KEY:
-        raise HTTPException(503, "GATEWAY_MASTER_KEY 未配置，管理页不可用")
+    if not auth.MASTER_KEY:
+        raise HTTPException(503, "管理登录暂不可用")
+    destination = _destination(request.query_params.get("next", ""))
     if auth.has_valid_session(request):
-        return RedirectResponse(url="/manage/", status_code=302)
-    return templates.TemplateResponse(request, "login.html", {})
+        return RedirectResponse(destination, status_code=302, headers=_LOGIN_HEADERS)
+    return _login_form(request, destination)
 
 
+async def _login_fields(request: Request, browser_form: bool) -> dict:
+    media = request.headers.get("content-type", "").partition(";")[0].lower().strip()
+    if media != ("application/x-www-form-urlencoded" if browser_form else "application/json"):
+        raise HTTPException(415, "不支持的登录格式")
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 16384:
+            raise HTTPException(413, "登录请求过大")
+        raw.extend(chunk)
+    try:
+        if browser_form:
+            pairs = parse_qsl(raw.decode(), keep_blank_values=True, max_num_fields=4, errors="strict")
+            fields = dict(pairs)
+            if len(fields) != len(pairs):
+                return {}
+        else:
+            fields = json.loads(raw)
+        if isinstance(fields, dict) and all(isinstance(v, str) for v in fields.values()):
+            return fields
+    except (ValueError, RecursionError):
+        pass
+    return {}
+
+
+@router.post("/login")
 @router.post("/api/login")
 async def do_login(request: Request):
-    """登录验证：master key 正确 → 签发会话 Cookie + 审计。
-
-    注意：必须把 Cookie 设到返回的 JSONResponse 上，而非注入的 response 参数——
-    FastAPI 在返回显式 Response 时会丢弃注入 response 上设的 header。"""
-    if not MASTER_KEY:
-        raise HTTPException(503, "GATEWAY_MASTER_KEY 未配置")
-    body = await request.json()
-    submitted = (body.get("key") or "").strip()
-    ip = _client_ip(request)
-    ua = request.headers.get("user-agent", "")
-
-    if auth.check_master_key(submitted):
-        resp = JSONResponse({"ok": True})
-        auth.issue_session(resp)  # Cookie 设到真正返回的 response 上
-        audit.log_login(success=True, ip=ip, user_agent=ua, note="login")
-        return resp
-    audit.log_login(success=False, ip=ip, user_agent=ua, note="wrong key")
-    raise HTTPException(401, "管理密钥错误")
+    auth.same_origin(request)
+    browser_form = request.url.path.endswith("/manage/login")
+    if browser_form and not (request.headers.get("origin") or request.headers.get("sec-fetch-site") == "same-origin"):
+        raise HTTPException(403, "需要同源登录")
+    if not auth.MASTER_KEY:
+        raise HTTPException(503, "管理登录暂不可用")
+    fields = await _login_fields(request, browser_form)
+    destination = _destination(fields.pop("next", "")) if browser_form else "/manage/"
+    peer = request.client.host if request.client else "-"
+    if auth.login_limited(peer):
+        raise HTTPException(429, "登录尝试过多，请稍后重试", headers={"Retry-After": "60", **_LOGIN_HEADERS})
+    legacy = not browser_form or request.query_params.get("method") == "key"
+    if legacy:
+        valid = set(fields) == {"key"} and auth.check_master_key(fields["key"].strip())
+    else:
+        valid = set(fields) == {"username", "password"} and auth.check_ui_admin(fields["username"], fields["password"])
+    if not valid:
+        auth.record_login_failure(peer)
+    audit.log_login(success=valid, ip=peer, user_agent=request.headers.get("user-agent", ""),
+                    note="login" if valid else "invalid credentials")
+    if not valid:
+        if browser_form:
+            return _login_form(request, destination, "登录凭据错误", 401)
+        raise HTTPException(401, "登录凭据错误", headers=_LOGIN_HEADERS)
+    resp = (RedirectResponse(destination, status_code=303, headers=_LOGIN_HEADERS) if browser_form
+            else JSONResponse({"ok": True}, headers=_LOGIN_HEADERS))
+    auth.issue_session(resp, request)
+    return resp
 
 
 @router.post("/logout")
 async def logout(request: Request):
     """登出：清 Cookie + 审计。"""
+    auth.same_origin(request)
     was_logged_in = auth.has_valid_session(request)
     resp = RedirectResponse(url="/manage/login", status_code=302)
-    auth.clear_session(resp)
+    auth.clear_session(resp, request)
     if was_logged_in:
         audit.log_login(success=True, ip=_client_ip(request),
                         user_agent=request.headers.get("user-agent", ""), note="logout")
@@ -220,7 +272,7 @@ async def manage_page(request: Request):
         "logins": logins,
         "headroom_enabled": _headroom_enabled(),
     })
-    auth.renew_session(resp)  # 滑动续命：Cookie 设到真正返回的 response 上
+    auth.renew_session(resp, request)  # 滑动续命：Cookie 设到真正返回的 response 上
     return resp
 
 
@@ -267,7 +319,7 @@ async def new_key(request: Request) -> JSONResponse:
     if r.status_code != 200 or "key" not in r.json():
         raise HTTPException(500, f"LiteLLM 创建失败: {r.text}")
     resp = JSONResponse(r.json())
-    auth.renew_session(resp)
+    auth.renew_session(resp, request)
     return resp
 
 
@@ -295,7 +347,7 @@ async def delete_key(request: Request) -> JSONResponse:
         )
     ct = r.headers.get("content-type", "")
     resp = JSONResponse(r.json() if ct.startswith("application/json") else {"raw": r.text})
-    auth.renew_session(resp)
+    auth.renew_session(resp, request)
     return resp
 
 
@@ -360,7 +412,7 @@ async def update_key(request: Request) -> JSONResponse:
     if r.status_code != 200:
         raise HTTPException(500, f"LiteLLM 更新失败: {r.text}")
     resp = JSONResponse(r.json())
-    auth.renew_session(resp)
+    auth.renew_session(resp, request)
     return resp
 
 
@@ -387,7 +439,7 @@ async def backends_page(request: Request):
         "sync": backends_sync.STATUS.as_dict(),
         "sync_interval": int(backends_sync.SYNC_INTERVAL_SECONDS),
     })
-    auth.renew_session(resp)
+    auth.renew_session(resp, request)
     return resp
 
 
@@ -430,7 +482,7 @@ async def save_backends(request: Request) -> JSONResponse:
         "reload_error": reload_error,
         "sync_interval": int(backends_sync.SYNC_INTERVAL_SECONDS),
     })
-    auth.renew_session(resp)
+    auth.renew_session(resp, request)
     return resp
 
 
@@ -449,7 +501,7 @@ async def secrets_page(request: Request):
     reads = audit.recent_secret_reads(10)
     resp = templates.TemplateResponse(request, "secrets.html", {
         "secrets": rows, "db_ok": db_ok, "secret_reads": reads})
-    auth.renew_session(resp)
+    auth.renew_session(resp, request)
     return resp
 
 
@@ -467,7 +519,7 @@ async def secrets_set(request: Request) -> JSONResponse:
                     user_agent=request.headers.get("user-agent", ""),
                     note=f"secrets:set:{(body.get('name') or '?')[:40]}")
     resp = JSONResponse({"ok": True})
-    auth.renew_session(resp)
+    auth.renew_session(resp, request)
     return resp
 
 
@@ -486,7 +538,7 @@ async def secrets_delete(request: Request) -> JSONResponse:
                     user_agent=request.headers.get("user-agent", ""),
                     note=f"secrets:delete:{name[:40]}")
     resp = JSONResponse({"ok": True, "deleted": n})
-    auth.renew_session(resp)
+    auth.renew_session(resp, request)
     return resp
 
 
@@ -520,7 +572,7 @@ async def test_page(request: Request):
     resp = templates.TemplateResponse(request, "test.html", {
         "targets": _backend_test_targets(),
     })
-    auth.renew_session(resp)
+    auth.renew_session(resp, request)
     return resp
 
 
@@ -578,7 +630,7 @@ async def api_test(request: Request) -> JSONResponse:
         "request": payload,
     }
     resp = JSONResponse(out)
-    auth.renew_session(resp)
+    auth.renew_session(resp, request)
     return resp
 
 
