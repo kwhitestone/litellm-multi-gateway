@@ -84,14 +84,11 @@ async def observe_overload(grant, raw, headers):
 
 async def http_failure(response):
     # Only identity-encoded, bounded JSON error envelopes can affect shared state
-    # or be surfaced to the client.
-    if response.status_code in (429, 503):
-        scope = (429, 503)
-    elif 400 <= response.status_code < 500:
-        scope = (response.status_code,)
-    else:
+    # or be surfaced to the client. Anything but 429/503 and other 4xx stays unread.
+    status = response.status_code
+    if status not in (429, 503) and not 400 <= status < 500:
         return {}
-    if response.status_code not in scope or response.headers.get("content-encoding", "identity") != "identity":
+    if response.headers.get("content-encoding", "identity") != "identity":
         return {}
     body = bytearray()
     try:
@@ -106,8 +103,10 @@ async def http_failure(response):
         if isinstance(data.get("error"), dict):
             return data["error"]
         # FastAPI-style validation errors carry "detail" instead of "error".
+        # Only client errors other than 429, which keeps its pinned semantics.
         detail = data.get("detail")
-        if response.status_code < 500 and isinstance(detail, str) and DETAIL.fullmatch(detail):
+        if (400 <= status < 500 and status != 429
+                and isinstance(detail, str) and DETAIL.fullmatch(detail)):
             return {"code": "invalid_request_error", "type": "invalid_request_error", "detail": detail}
         return {}
     except (ValueError, RecursionError, httpx.HTTPError, TimeoutError):
@@ -269,6 +268,8 @@ class OwnerHTTP(AsyncHTTPHandler):
             grant.error = safe_error({"code": code, "type": error_type,
                                       "headers": {"retry-after": response.headers.get("retry-after")}})
             grant.error = safe_error(raw, grant.error)
+            # http_failure never produces a detail for 429/503, so the pinned rate
+            # and overload semantics cannot be overridden by a client-error body.
             if isinstance(raw, dict) and "detail" in raw and 400 <= response.status_code < 500:
                 grant.error["detail"] = raw["detail"]
             delay = retry_delay(grant.error, response.headers)
