@@ -106,6 +106,7 @@ backends:
     needs_vision: true
     models:
       glm: { litellm_model: anthropic/glm-5.3 }
+      glm-5.4: { litellm_model: anthropic/glm-5.4 }
       glm-flash: { litellm_model: anthropic/glm-5.3-flash, needs_vision: false }
     mapping:
       "*": glm         # 所有 claude 名 -> zai-glm
