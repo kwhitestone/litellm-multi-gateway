@@ -1,75 +1,71 @@
-# =============================================================================
-# backends.yaml — 后端配置单一真相源（人类编辑这个文件）
-# =============================================================================
-# 改完跑：./keys.sh gen-config   （重新生成 litellm/profiles/multi.yaml）
-#         docker compose up -d   （重启 litellm 让新 config 生效）
-#
-# 每个后端声明：
-#   api_base       后端 API 地址
-#   key_env        读哪个环境变量当 api_key（对应 .env 里的变量名）
-#   needs_vision   true=纯文本端点，图片需转文字；false=原生多模态，图片原图透传
-#   models         该后端提供的模型，key=模型名，value.litellm_model=litellm 的 provider/model
-#   mapping        【可选】claude 名 -> 后端模型 的映射规则。省略=identity（名即真名）
-#
-# mapping 语法（key 可以是）：
-#   "*"                      通配默认（所有未显式指定的 claude 名都走它）
-#   "claude-sonnet-5"        精确全名（优先级最高）
-#   "claude-haiku-*"         通配前缀（* 只能在末尾）
-#   value 必须是该后端 models 里的一个模型名（不带后端前缀）。
-#
-# model_name 命名规则（gen-config 生成 multi.yaml 时）：
-#   非 claude 后端：<backend>-<model>，如 ark-glm-5.2、zai-glm-5.2
-#   claude 后端：model_name = 模型名本身（claude-sonnet-5），因 Claude Code 发默认名要直接命中
-# =============================================================================
-
 backends:
-  # ===== codex（公司 OpenAI 兼容网关；默认 gpt-6-astra）=====
   codex:
     api_base: https://aicoding-gateway.ndaeweb.com:8443/v1
     key_env: CODEX_API_KEY
     needs_vision: false
     models:
-      gpt-6-astra: { litellm_model: openai/gpt-6-astra }
-      gpt-6.1-sol: { litellm_model: openai/gpt-6.1-sol }
-      gpt-6-sol: { litellm_model: openai/gpt-6-sol }
-      gpt-5.5: { litellm_model: openai/gpt-5.5 }
-      gpt-5.6: { litellm_model: openai/gpt-5.6 }
-      gpt-5.6-sol: { litellm_model: openai/gpt-5.6-sol }
-      gpt-5.6-terra: { litellm_model: openai/gpt-5.6-terra }
-      gpt-5.6-luna: { litellm_model: openai/gpt-5.6-luna }
+      gpt-6-astra:
+        litellm_model: openai/gpt-6-astra
+      gpt-5.5:
+        litellm_model: openai/gpt-5.5
+      gpt-5.6:
+        litellm_model: openai/gpt-5.6
+      gpt-5.6-sol:
+        litellm_model: openai/gpt-5.6-sol
+      gpt-5.6-terra:
+        litellm_model: openai/gpt-5.6-terra
+      gpt-5.6-luna:
+        litellm_model: openai/gpt-5.6-luna
+      gpt-6.1-sol:
+        litellm_model: openai/gpt-6.1-sol
+      gpt-6-sol:
+        litellm_model: openai/gpt-6-sol
+      gpt-6.2-astra:
+        litellm_model: openai/gpt-6.2-astra
+      gpt-6.2-sol:
+        litellm_model: openai/gpt-6.2-sol
     mapping:
-      "*": gpt-6-astra
-
-  # ===== ark（火山方舟 coding plan，纯文本端点，图片需转文字）=====
+      '*': gpt-6-astra
   ark:
     api_base: https://ark.cn-beijing.volces.com/api/coding
     key_env: ARK_API_KEY
     needs_vision: true
-    strip_thinking: true   # ark 不认 thinking.type=disabled（Claude Code 默认会发），剥掉；zai/claude 不需要
+    strip_thinking: true
     models:
-      glm: { litellm_model: anthropic/glm-5.3, max_output_tokens: 131072 }
-      glm-flash: { litellm_model: anthropic/glm-5.3-flash, needs_vision: false, max_output_tokens: 131072 }
+      glm:
+        litellm_model: anthropic/glm-5.3
+        max_output_tokens: 131072
+      glm-flash:
+        litellm_model: anthropic/glm-5.3-flash
+        max_output_tokens: 131072
+        needs_vision: false
     mapping:
-      "*": glm          # 所有 claude 名 -> ark-glm
-
-  # ===== claude（公司网关，原生多模态，图片原图透传）=====
-  # mapping：sonnet-5/opus-5 收口到 5-5 版，其余 identity。全部名字显式列出
-  # （无 "*" 兜底，新增模型必须同步加一行，否则 resolve_mapping 直接报错）。
-  # 原版 claude-sonnet-5 / claude-opus-5 仍在 models 里，改回 identity 即可恢复。
+      '*': glm
   claude:
     api_base: https://aicoding-gateway.ndaeweb.com:8443
     key_env: CLAUDE_CODE_KEY
     needs_vision: false
     models:
-      claude-haiku-4-5-20251001: { litellm_model: anthropic/claude-haiku-4-5-20251001 }
-      claude-sonnet-4-6: { litellm_model: anthropic/claude-sonnet-4-6 }
-      claude-sonnet-5: { litellm_model: anthropic/claude-sonnet-5 }
-      claude-sonnet-4-8: { litellm_model: anthropic/claude-sonnet-4-8 }
-      claude-opus-4-8: { litellm_model: anthropic/claude-opus-4-8 }
-      claude-opus-5: { litellm_model: anthropic/claude-opus-5 }
-      claude-opus-5-5: { litellm_model: anthropic/claude-opus-5-5 }
-      claude-fable-5: { litellm_model: anthropic/claude-fable-5 }
-      claude-sonnet-5-5: { litellm_model: anthropic/claude-sonnet-5-5 }
+      claude-haiku-4-5-20251001:
+        litellm_model: anthropic/claude-haiku-4-5-20251001
+      claude-sonnet-4-6:
+        litellm_model: anthropic/claude-sonnet-4-6
+      claude-sonnet-5:
+        litellm_model: anthropic/claude-sonnet-5
+      claude-sonnet-4-8:
+        litellm_model: anthropic/claude-sonnet-4-8
+      claude-opus-4-8:
+        litellm_model: anthropic/claude-opus-4-8
+      claude-opus-5:
+        litellm_model: anthropic/claude-opus-5
+      claude-opus-5-5:
+        litellm_model: anthropic/claude-opus-5-5
+      claude-fable-5:
+        litellm_model: anthropic/claude-fable-5
+      claude-fable-5-2:
+        litellm_model: anthropic/claude-fable-5-2
+      claude-sonnet-5-5:
+        litellm_model: anthropic/claude-sonnet-5-5
     mapping:
       claude-haiku-4-5-20251001: claude-haiku-4-5-20251001
       claude-sonnet-4-6: claude-sonnet-4-6
@@ -80,55 +76,135 @@ backends:
       claude-opus-5-5: claude-opus-5-5
       claude-fable-5: claude-fable-5
       claude-sonnet-5-5: claude-sonnet-5-5
-
-  # ===== sub_ark（nd-sub2api 聚合网关，Anthropic 协议，纯文本端点，图片需转文字）=====
-  # api_base 写死而非读 SUB_ARK_BASE_URL：管理页「上游直连测试」直接拿这个值拼 URL，
-  # 写成 os.environ/ 引用会让测试页把字面量当域名。换地址改这一行即可。
-  # 只收录实测通过 /v1/messages 的模型：上游还暴露 kimi-k3 / doubao-seed-2.1-pro /
-  # deepseek-v3.2 等，但它们不在 coding plan 白名单里，调用直接 not_found_error。
+      claude-fable-5-2: claude-fable-5-2
   sub_ark:
     api_base: https://nd-sub2api.sdp.ndaeweb.com
     key_env: SUB_ARK_API_KEY
     needs_vision: true
     models:
-      glm: { litellm_model: anthropic/glm-5.3, max_output_tokens: 131072 }
-      glm-flash: { litellm_model: anthropic/glm-5.3-flash, needs_vision: false, max_output_tokens: 131072 }
-      kimi: { litellm_model: anthropic/kimi-k2.7-code }
-      deepseek: { litellm_model: anthropic/deepseek-latest }   # 实际落到 deepseek-v4-pro
-      minimax: { litellm_model: anthropic/minimax-m3 }
-      glm-5.4: { litellm_model: anthropic/glm-5.4, needs_vision: false, max_output_tokens: 131072 }
+      glm:
+        litellm_model: anthropic/glm-5.3
+        max_output_tokens: 131072
+      glm-flash:
+        litellm_model: anthropic/glm-5.3-flash
+        max_output_tokens: 131072
+        needs_vision: false
+      kimi:
+        litellm_model: anthropic/kimi-k2.7-code
+      deepseek:
+        litellm_model: anthropic/deepseek-latest
+      minimax:
+        litellm_model: anthropic/minimax-m3
+      glm-5.4:
+        litellm_model: anthropic/glm-5.4
+        max_output_tokens: 131072
+        needs_vision: false
     mapping:
-      "*": glm          # 所有 claude 名 -> sub_ark-glm
-
-  # ===== zai（智谱 BigModel，glm-5.2 纯文本，图片需转文字）=====
+      '*': glm
   zai:
     api_base: https://open.bigmodel.cn/api/anthropic
     key_env: Z_AI_API_KEY
     needs_vision: true
     models:
-      glm: { litellm_model: anthropic/glm-5.3, max_output_tokens: 131072 }
-      glm-5.4: { litellm_model: anthropic/glm-5.4, max_output_tokens: 131072 }
-      glm-flash: { litellm_model: anthropic/glm-5.3-flash, needs_vision: false, max_output_tokens: 131072 }
+      glm:
+        litellm_model: anthropic/glm-5.3
+        max_output_tokens: 131072
+      glm-5.4:
+        litellm_model: anthropic/glm-5.4
+        max_output_tokens: 131072
+      glm-flash:
+        litellm_model: anthropic/glm-5.3-flash
+        max_output_tokens: 131072
+        needs_vision: false
     mapping:
-      "*": glm         # 所有 claude 名 -> zai-glm
-
-# -----------------------------------------------------------------------------
-# 以下与后端无关，gen-config 时原样拼进 multi.yaml 尾部
-# -----------------------------------------------------------------------------
+      '*': glm
+  wb_openai:
+    api_base: https://aicoding-gateway.ndaeweb.com:8443/v1
+    key_env: WB_OPENAI_API_KEY
+    needs_vision: false
+    models:
+      gpt-6-astra:
+        litellm_model: openai/gpt-6-astra
+      gpt-6.1-sol:
+        litellm_model: openai/gpt-6.1-sol
+      gpt-4o-audio-preview:
+        litellm_model: openai/gpt-4o-audio-preview
+      gpt-4o-realtime-preview:
+        litellm_model: openai/gpt-4o-realtime-preview
+      gpt-5.2:
+        litellm_model: openai/gpt-5.2
+      gpt-5.2-2025-12-11:
+        litellm_model: openai/gpt-5.2-2025-12-11
+      gpt-5.2-chat-latest:
+        litellm_model: openai/gpt-5.2-chat-latest
+      gpt-5.2-pro:
+        litellm_model: openai/gpt-5.2-pro
+      gpt-5.2-pro-2025-12-11:
+        litellm_model: openai/gpt-5.2-pro-2025-12-11
+      gpt-5.3-codex-spark:
+        litellm_model: openai/gpt-5.3-codex-spark
+      gpt-5.4:
+        litellm_model: openai/gpt-5.4
+      gpt-5.4-2026-03-05:
+        litellm_model: openai/gpt-5.4-2026-03-05
+      gpt-5.4-mini:
+        litellm_model: openai/gpt-5.4-mini
+      gpt-5.6:
+        litellm_model: openai/gpt-5.6
+      gpt-5.6-luna:
+        litellm_model: openai/gpt-5.6-luna
+      gpt-5.6-sol:
+        litellm_model: openai/gpt-5.6-sol
+      gpt-5.6-terra:
+        litellm_model: openai/gpt-5.6-terra
+      gpt-6:
+        litellm_model: openai/gpt-6
+      gpt-6-luna:
+        litellm_model: openai/gpt-6-luna
+      gpt-6-sol:
+        litellm_model: openai/gpt-6-sol
+      gpt-6.1-terra:
+        litellm_model: openai/gpt-6.1-terra
+      gpt-6.2-astra:
+        litellm_model: openai/gpt-6.2-astra
+      gpt-6.2-sol:
+        litellm_model: openai/gpt-6.2-sol
+      gpt-image-1:
+        litellm_model: openai/gpt-image-1
+      gpt-image-1.5:
+        litellm_model: openai/gpt-image-1.5
+      gpt-image-2:
+        litellm_model: openai/gpt-image-2
+      gpt-image-2.5-flare:
+        litellm_model: openai/gpt-image-2.5-flare
+      gpt-image-2.5-sunburst:
+        litellm_model: openai/gpt-image-2.5-sunburst
+      gpt-image-2.6-flare:
+        litellm_model: openai/gpt-image-2.6-flare
+      gpt-image-2.6-sunburst:
+        litellm_model: openai/gpt-image-2.6-sunburst
+  wb_anthropic:
+    api_base: https://aicoding-gateway.ndaeweb.com:8443
+    key_env: WB_ANTHROPIC_API_KEY
+    needs_vision: false
+    models:
+      claude-sonnet-5-5:
+        litellm_model: anthropic/claude-sonnet-5-5
+      claude-opus-5-5:
+        litellm_model: anthropic/claude-opus-5-5
+      claude-fable-5-2:
+        litellm_model: anthropic/claude-fable-5-2
 litellm_settings:
-  callbacks: [hooks.vision_hook.VisionPreRequestHook]   # vision：按模型 needs_vision 转图/透传
-  drop_params: true   # 丢弃后端不支持的参数（如 glm 不支持 reasoning_effort）。claude 模型在 supported_openai_params 里声明了 reasoning_effort/thinking，不会被误丢
+  callbacks:
+  - hooks.vision_hook.VisionPreRequestHook
+  drop_params: true
   request_timeout: 600
   num_retries: 2
-
 general_settings:
-  database_url: os.environ/DATABASE_URL   # 线上=托管 PG 连接串；本地 .env 里 DATABASE_URL 指向 compose 的 pg
-  master_key: os.environ/GATEWAY_MASTER_KEY   # 网关管理密钥，与 provider key 解耦（本地 .env 设等于 ARK 值即可）
-  store_model_in_db: true                # Admin UI Logs 页查看 request/response 详情
-  store_prompts_in_spend_logs: true      # 把请求 messages/响应存进 DB
-  forward_client_headers_to_llm_api: true   # 转发 anthropic-beta 等 header（skills/ToolSearch 依赖）
-  ip_allowlist:                          # IP 白名单：只有列表内 IP 能访问网关
-    - "127.0.0.1"                        # 本机（默认场景）
-    # 需要远程访问时取消注释并填实际 IP：
-    # - "192.168.1.0/24"                # 局域网网段
-    # - "203.0.113.5"                   # 特定公网 IP
+  database_url: os.environ/DATABASE_URL
+  master_key: os.environ/GATEWAY_MASTER_KEY
+  store_model_in_db: true
+  store_prompts_in_spend_logs: false
+  forward_client_headers_to_llm_api: true
+  ip_allowlist:
+  - 127.0.0.1
