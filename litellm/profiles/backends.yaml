@@ -35,9 +35,11 @@ backends:
       glm:
         litellm_model: anthropic/glm-5.3
         max_output_tokens: 131072
+        default_max_tokens: 131072
       glm-flash:
         litellm_model: anthropic/glm-5.3-flash
         max_output_tokens: 131072
+        default_max_tokens: 131072
         needs_vision: false
     mapping:
       '*': glm
@@ -85,9 +87,11 @@ backends:
       glm:
         litellm_model: anthropic/glm-5.3
         max_output_tokens: 131072
+        default_max_tokens: 131072
       glm-flash:
         litellm_model: anthropic/glm-5.3-flash
         max_output_tokens: 131072
+        default_max_tokens: 131072
         needs_vision: false
       kimi:
         litellm_model: anthropic/kimi-k2.7-code
@@ -98,6 +102,7 @@ backends:
       glm-5.4:
         litellm_model: anthropic/glm-5.4
         max_output_tokens: 131072
+        default_max_tokens: 131072
         needs_vision: false
     mapping:
       '*': glm
@@ -109,12 +114,15 @@ backends:
       glm:
         litellm_model: anthropic/glm-5.3
         max_output_tokens: 131072
+        default_max_tokens: 131072
       glm-5.4:
         litellm_model: anthropic/glm-5.4
         max_output_tokens: 131072
+        default_max_tokens: 131072
       glm-flash:
         litellm_model: anthropic/glm-5.3-flash
         max_output_tokens: 131072
+        default_max_tokens: 131072
         needs_vision: false
     mapping:
       '*': glm

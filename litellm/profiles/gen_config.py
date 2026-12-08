@@ -166,13 +166,21 @@ def gen_multi_yaml(cfg: dict) -> str:
             # 放行/拒绝请求——超限由上游自己报错。
             mot = spec.get("max_output_tokens")
             mot_tag = f" max_output_tokens: {mot}" if mot is not None else ""
+            # spec 级 default_max_tokens（可选）：写进 litellm_params.max_tokens，成为客户端
+            # 不传 max_tokens 时网关实际发给上游的值。anthropic 线条目的默认值本来取自
+            # LiteLLM 内置价目表（查不到则 DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS=4096），glm 系列
+            # 两处都没有，4096 会被思考模型全部烧在 reasoning 上、正文为空。按条目给默认值
+            # 只影响写了这个键的模型；客户端显式传的 max_tokens / max_completion_tokens
+            # 仍优先于此处。不写该键时生成结果与改前逐字节一致。
+            dmt = spec.get("default_max_tokens")
+            dmt_part = f", max_tokens: {dmt}" if dmt is not None else ""
             lines.append(
                 f"  - model_name: {mn}   # needs_vision: {str(nv).lower()} "
                 f"strip_thinking: {str(st).lower()}{mot_tag}"
             )
             lines.append(
                 f"    litellm_params: {{ model: {lm}, api_base: {api_base}, "
-                f"api_key: os.environ/{key_env} }}"
+                f"api_key: os.environ/{key_env}{dmt_part} }}"
             )
             if mot is not None:
                 lines.append("    model_info:")
