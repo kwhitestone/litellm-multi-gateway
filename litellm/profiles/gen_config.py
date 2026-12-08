@@ -161,14 +161,22 @@ def gen_multi_yaml(cfg: dict) -> str:
             lm = spec["litellm_model"]
             api_base = b["api_base"]
             key_env = b["key_env"]
+            # spec 级 max_output_tokens（可选）：写进 model_info，让 /v1/models、/model/info
+            # 向客户端声明该模型的输出上限（如 GLM-5.3 系列 131072）。只是声明，网关不据此
+            # 放行/拒绝请求——超限由上游自己报错。
+            mot = spec.get("max_output_tokens")
+            mot_tag = f" max_output_tokens: {mot}" if mot is not None else ""
             lines.append(
                 f"  - model_name: {mn}   # needs_vision: {str(nv).lower()} "
-                f"strip_thinking: {str(st).lower()}"
+                f"strip_thinking: {str(st).lower()}{mot_tag}"
             )
             lines.append(
                 f"    litellm_params: {{ model: {lm}, api_base: {api_base}, "
                 f"api_key: os.environ/{key_env} }}"
             )
+            if mot is not None:
+                lines.append("    model_info:")
+                lines.append(f"      max_output_tokens: {mot}")
         lines.append("")
 
     # headroom 压缩：HEADROOM_API_BASE 配了才生成（见 headroom_settings 注释）

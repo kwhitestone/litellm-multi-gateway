@@ -47,8 +47,8 @@ backends:
     needs_vision: true
     strip_thinking: true   # ark 不认 thinking.type=disabled（Claude Code 默认会发），剥掉；zai/claude 不需要
     models:
-      glm: { litellm_model: anthropic/glm-5.3 }
-      glm-flash: { litellm_model: anthropic/glm-5.3-flash, needs_vision: false }
+      glm: { litellm_model: anthropic/glm-5.3, max_output_tokens: 131072 }
+      glm-flash: { litellm_model: anthropic/glm-5.3-flash, needs_vision: false, max_output_tokens: 131072 }
     mapping:
       "*": glm          # 所有 claude 名 -> ark-glm
 
@@ -91,11 +91,12 @@ backends:
     key_env: SUB_ARK_API_KEY
     needs_vision: true
     models:
-      glm: { litellm_model: anthropic/glm-5.3 }
-      glm-flash: { litellm_model: anthropic/glm-5.3-flash, needs_vision: false }
+      glm: { litellm_model: anthropic/glm-5.3, max_output_tokens: 131072 }
+      glm-flash: { litellm_model: anthropic/glm-5.3-flash, needs_vision: false, max_output_tokens: 131072 }
       kimi: { litellm_model: anthropic/kimi-k2.7-code }
       deepseek: { litellm_model: anthropic/deepseek-latest }   # 实际落到 deepseek-v4-pro
       minimax: { litellm_model: anthropic/minimax-m3 }
+      glm-5.4: { litellm_model: anthropic/glm-5.4, needs_vision: false, max_output_tokens: 131072 }
     mapping:
       "*": glm          # 所有 claude 名 -> sub_ark-glm
 
@@ -105,9 +106,9 @@ backends:
     key_env: Z_AI_API_KEY
     needs_vision: true
     models:
-      glm: { litellm_model: anthropic/glm-5.3 }
-      glm-5.4: { litellm_model: anthropic/glm-5.4 }
-      glm-flash: { litellm_model: anthropic/glm-5.3-flash, needs_vision: false }
+      glm: { litellm_model: anthropic/glm-5.3, max_output_tokens: 131072 }
+      glm-5.4: { litellm_model: anthropic/glm-5.4, max_output_tokens: 131072 }
+      glm-flash: { litellm_model: anthropic/glm-5.3-flash, needs_vision: false, max_output_tokens: 131072 }
     mapping:
       "*": glm         # 所有 claude 名 -> zai-glm
 
