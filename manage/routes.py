@@ -96,7 +96,12 @@ def _resolve_aliases(gc, backend_str: str) -> tuple[dict[str, str], list[str]]:
             raise HTTPException(400, f"未知后端: {b}（可选: {', '.join(sorted(available))}）")
 
     if len(backends) == 1:
-        return gc.resolve_mapping(backends[0], cfg), []
+        backend = backends[0]
+        aliases = gc.resolve_mapping(backend, cfg)
+        if "claude" in available:
+            return aliases, []
+        direct = {gc.model_name_for(backend, m) for m in cfg["backends"][backend]["models"]}
+        return aliases, sorted(set(aliases) | direct)
 
     cc = gc.claude_names(cfg)
     short: dict[str, str] = {}
@@ -701,7 +706,7 @@ async def _fetch_keys() -> list[dict[str, Any]]:
             # claude 七名：若全是 identity（同名）或指向同一目标，摘要成一行；否则逐条列
             unique_targets = set(cc_map.values())
             if len(unique_targets) == 1 and len(cc_map) >= 7:
-                mappings.append({"from": "claude 七名（默认）", "to": next(iter(unique_targets))})
+                mappings.append({"from": f"Claude 模型（{len(cc_map)} 个）", "to": next(iter(unique_targets))})
             else:
                 for k, v in sorted(cc_map.items()):
                     mappings.append({"from": k, "to": v})
