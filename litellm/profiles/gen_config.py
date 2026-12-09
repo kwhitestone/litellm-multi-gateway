@@ -79,11 +79,14 @@ def load_backends(path: Path = DEFAULT_BACKENDS) -> dict:
 
 
 def claude_names(cfg: dict) -> list[str]:
-    """CC 七名列表 = claude 后端的 models key（单一真相源，不再硬编码）。"""
-    claude = cfg["backends"].get("claude")
-    if not claude:
-        sys.exit("错误：backends.yaml 里没有 claude 后端，无法确定 claude 名列表")
-    return list(claude["models"].keys())
+    """Prefer the legacy client catalog, otherwise use declared Claude model names."""
+    backends = cfg["backends"]
+    if "claude" in backends:
+        return list(backends["claude"]["models"])
+    return list(dict.fromkeys(
+        name for backend in backends.values()
+        for name in backend["models"] if name.startswith("claude-")
+    ))
 
 
 def model_name_for(backend: str, model: str) -> str:
@@ -112,10 +115,18 @@ def resolve_mapping(backend: str, cfg: dict) -> dict[str, str]:
     if not b:
         sys.exit(f"错误：未知后端 {backend!r}，可选：{', '.join(cfg['backends'])}")
 
+    if not b["models"]:
+        sys.exit(f"错误：后端 {backend} 的 models 为空")
     mapping = b.get("mapping")
     if not mapping:
-        # identity：claude 名映射到同名 model_name
-        return {c: model_name_for(backend, c) for c in cc}
+        # Without a legacy catalog, identity aliases must exist on this backend.
+        return {c: model_name_for(backend, c) for c in cc
+                if "claude" in cfg["backends"] or c in b["models"]}
+
+    if "claude" not in cfg["backends"]:
+        for target in mapping.values():
+            if target not in b["models"]:
+                sys.exit(f"错误：后端 {backend} 的 mapping 目标 {target!r} 不在 models 中")
 
     # 有 mapping：按特异性解析（精确名 > prefix-* > *）。低特异性先记，高特异性覆盖。
     def specificity(pat: str) -> int:
@@ -242,9 +253,8 @@ def cmd_aliases(args: list[str]) -> None:
     backend = positional[0]
     cfg = load_backends(backends)
     aliases = resolve_mapping(backend, cfg)
-    cc = claude_names(cfg)
     b_models = {model_name_for(backend, m) for m in cfg["backends"][backend]["models"]}
-    models = sorted(set(cc) | b_models)
+    models = sorted(set(aliases) | b_models)
     print(json.dumps({"aliases": aliases, "models": models}))
 
 

@@ -82,7 +82,7 @@ def validate(content: str) -> str:
     两层校验：
       1. gen-config 试生成 config.yaml（YAML 语法 / backends 结构）
       2. 逐后端跑 resolve_mapping（mapping 指向不存在的模型 / 缺 "*" 兜底 /
-         缺 claude 后端）-- gen-config 本身不走这步，keys.sh 建 key 时才会踩到，
+         后端模型为空）-- gen-config 本身不走这步，keys.sh 建 key 时才会踩到，
          这里提前拦下，避免保存成功但建 key 全 500。"""
     import importlib.util
     import tempfile
